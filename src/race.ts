@@ -139,7 +139,7 @@ export class Race {
     this.knockoutIn = this.knockoutEvery;
     if (this.mode === 'trial' && opts.ghost && opts.ghost.length >= 8) {
       this.ghostData = opts.ghost;
-      this.ghost = buildSledModel(0xbfd9ee, 0xffffff, sledById(sled).shape).group;
+      this.ghost = buildSledModel(0xbfd9ee, 0xffffff, sledById(sled).shape, sledById(sled).name).group;
       // A ghost is see-through and casts no shadow.
       this.ghost.traverse((o) => {
         const mesh = o as THREE.Mesh;

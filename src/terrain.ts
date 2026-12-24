@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { Track } from './track';
 import { makeNoise } from './noise';
 import { clamp, smoothstep } from './util';
+import { SURFACE_GLSL } from './rocks';
+import { detailTexture, rippleTexture, slopeTexture } from './textures';
 
 const MARGIN = 190;
 /** Beyond this distance from the track the terrain no longer cares about it. */
@@ -33,6 +35,7 @@ export class Terrain {
   readonly wet: Float32Array;
   readonly ice: Float32Array;
   readonly mesh: THREE.Mesh;
+  readonly material: THREE.MeshStandardMaterial;
   readonly sizeX: number;
   readonly sizeZ: number;
 
@@ -269,8 +272,9 @@ export class Terrain {
     // Mesh
     const pos = new Float32Array(nx * nz * 3);
     const col = new Float32Array(nx * nz * 3);
+    // How much bare rock shows, before the shader breaks its edge up.
+    const stony = new Float32Array(nx * nz);
     const snow = new THREE.Color(theme.snowTint);
-    const rock = new THREE.Color(theme.meadow ? 0x6e675c : 0x5b626b);
     for (let iz = 0; iz < nz; iz++) {
       for (let ix = 0; ix < nx; ix++) {
         const i = iz * nx + ix;
@@ -285,17 +289,14 @@ export class Terrain {
         const zu = heights[Math.max(0, iz - 1) * nx + ix];
         const zd = heights[Math.min(nz - 1, iz + 1) * nx + ix];
         const steep = Math.hypot(xr - xl, zd - zu) / (2 * cell);
-        const rocky = smoothstep(0.8, 1.2, steep + noise.noise2(x * 0.08, z * 0.08) * 0.15);
+        stony[i] = smoothstep(0.7, 1.3, steep + noise.noise2(x * 0.08, z * 0.08) * 0.15);
         // Grass varies more than snow does.
         const shade = theme.meadow
           ? 0.85 + 0.18 * noise.fbm(x * 0.015, z * 0.015, 3) + 0.06 * noise.noise2(x * 0.4, z * 0.4)
           : 0.95 + 0.05 * noise.noise2(x * 0.02, z * 0.02);
-        // Rock shows its layers.
-        const strata = 0.82 + 0.18 * Math.sin(heights[i] * 0.9 + noise.noise2(x * 0.05, z * 0.05) * 2.5);
-        const lit = shade * (1 - rocky) + strata * rocky;
-        col[i * 3] = (snow.r * (1 - rocky) + rock.r * rocky) * lit;
-        col[i * 3 + 1] = (snow.g * (1 - rocky) + rock.g * rocky) * lit;
-        col[i * 3 + 2] = (snow.b * (1 - rocky) + rock.b * rocky) * lit;
+        col[i * 3] = snow.r * shade;
+        col[i * 3 + 1] = snow.g * shade;
+        col[i * 3 + 2] = snow.b * shade;
       }
     }
     const index = new Uint32Array((nx - 1) * (nz - 1) * 6);
@@ -317,6 +318,7 @@ export class Terrain {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('stony', new THREE.BufferAttribute(stony, 1));
     geo.setAttribute('lat', new THREE.BufferAttribute(lat, 1));
     geo.setAttribute('trackHW', new THREE.BufferAttribute(hwv, 1));
     geo.setAttribute('ice', new THREE.BufferAttribute(ice, 1));
@@ -324,7 +326,8 @@ export class Terrain {
     geo.setIndex(new THREE.BufferAttribute(index, 1));
     geo.computeVertexNormals();
 
-    this.mesh = new THREE.Mesh(geo, makeSnowMaterial(track, plain));
+    this.material = makeSnowMaterial(track, plain);
+    this.mesh = new THREE.Mesh(geo, this.material);
     this.mesh.receiveShadow = true;
   }
 
@@ -375,20 +378,26 @@ export class Terrain {
 }
 
 /**
- * Snow material with the groomed racing surface, coloured edge lines and the
- * chequered start/finish lines drawn in the shader, so they stay crisp
- * regardless of terrain resolution.
+ * The ground: wind-rippled snow or grass, bare rock where it is steep, the
+ * groomed racing surface with its corduroy, coloured edge lines and the
+ * chequered start/finish lines. All of it is drawn in the shader, so it stays
+ * crisp regardless of terrain resolution.
  */
 function makeSnowMaterial(track: Track, plain: boolean) {
   const theme = track.def.theme;
   const line = (i: number) => new THREE.Vector4(track.px[i], track.pz[i], track.tx[i], track.tz[i]);
   const uniforms = {
     uSoft: { value: theme.meadow ? 2.2 : 0.4 },
+    uMeadow: { value: theme.meadow ? (theme.autumn ? 2 : 1) : 0 },
+    uRock: { value: new THREE.Color(theme.meadow ? 0x8d8474 : 0x707984) },
     uTrackColor: { value: new THREE.Color(theme.trackTint) },
     uEdgeL: { value: new THREE.Color(0x1d6fd1) },
     uEdgeR: { value: new THREE.Color(0xd8343a) },
     uLineA: { value: line(track.startIdx) },
     uLineB: { value: line(track.finishIdx) },
+    uDetail: { value: detailTexture() },
+    uSlope: { value: slopeTexture() },
+    uRipple: { value: rippleTexture() },
   };
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0 });
   mat.onBeforeCompile = (shader) => {
@@ -401,12 +410,15 @@ function makeSnowMaterial(track: Track, plain: boolean) {
         attribute float lat;
         attribute float trackHW;
         attribute float ice;
+        attribute float stony;
         attribute vec4 surf;
         varying float vIce;
+        varying float vStony;
         varying vec4 vSurf;
         varying float vLat;
         varying float vHW;
-        varying vec2 vWXZ;`,
+        varying vec3 vGround;
+        varying vec3 vGroundN;`,
       )
       .replace(
         '#include <begin_vertex>',
@@ -414,19 +426,42 @@ function makeSnowMaterial(track: Track, plain: boolean) {
         vLat = lat;
         vHW = trackHW;
         vIce = ice;
+        vStony = stony;
         vSurf = surf;
-        vWXZ = position.xz;`,
+        vGround = position;
+        vGroundN = normal;`,
       );
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
         varying float vLat;
-        varying vec2 vWXZ;
+        varying vec3 vGround;
+        varying vec3 vGroundN;
         varying float vHW;
         varying float vIce;
+        varying float vStony;
         varying vec4 vSurf;
         uniform float uSoft;
+        uniform float uMeadow;
+        uniform vec3 uRock;
+        uniform vec3 uTrackColor;
+        uniform vec3 uEdgeL;
+        uniform vec3 uEdgeR;
+        uniform vec4 uLineA;
+        uniform vec4 uLineB;
+        uniform sampler2D uRipple;
+        ${SURFACE_GLSL}
+        #define vWXZ vGround.xz
+        // Worked out with the colour, used again for the bumps, the shine and the glitter.
+        float gIce;
+        float gRock;
+        float gTrack;
+        /** How strongly the corduroy, the grain of the grass, and loose stones stand up here. */
+        float gRib;
+        float gNap;
+        float gStones;
+        float gLoose;
         float hash2(vec2 p) {
           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
         }
@@ -440,11 +475,6 @@ function makeSnowMaterial(track: Track, plain: boolean) {
           f = f * f * (3.0 - 2.0 * f);
           return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), f.x), f.y);
         }
-        uniform vec3 uTrackColor;
-        uniform vec3 uEdgeL;
-        uniform vec3 uEdgeR;
-        uniform vec4 uLineA;
-        uniform vec4 uLineB;
         float chequer(vec4 line, float onTrack) {
           vec2 rel = vWXZ - line.xy;
           float al = dot(rel, line.zw);
@@ -458,23 +488,78 @@ function makeSnowMaterial(track: Track, plain: boolean) {
         `#include <color_fragment>
         {
           float d = abs(vLat);
+          vec3 wn = normalize(vGroundN);
+          gRib = gNap = gStones = 0.0;
+          #ifdef PLAIN_GROUND
+            vec4 broad = vec4(0.5);
+            vec4 close = vec4(0.5);
+          #else
+            vec4 broad = texture2D(uDetail, vWXZ * 0.017);
+            vec4 close = texture2D(uDetail, vWXZ * 0.13);
+          #endif
           // On a meadow the snow road has a ragged, melting edge.
-          float rag = uSoft > 1.0 ? sin(vWXZ.x * 0.7) * sin(vWXZ.y * 0.9) * 0.9 : 0.0;
+          float rag = uSoft > 1.0 ? (sin(vWXZ.x * 0.7) * sin(vWXZ.y * 0.9) + (close.r - 0.5) * 2.4) * 0.9 : 0.0;
           float onTrack = 1.0 - smoothstep(vHW - 0.4 + rag, vHW + uSoft + rag, d);
           float iceAmt = smoothstep(0.35, 0.65, vIce);
-          vec3 iceCol = vec3(0.2, 0.47, 0.74) * (0.93 + 0.07 * sin(vWXZ.x * 0.31 + sin(vWXZ.y * 0.23) * 3.0));
+
+          // Open ground: grass or snow.
+          if (uMeadow > 0.5) {
+            // Sward: fresh and dry patches, clover-dark hollows, and a fine nap of blades.
+            vec3 grass = diffuseColor.rgb;
+            vec3 dry = uMeadow > 1.5 ? vec3(0.42, 0.29, 0.1) : vec3(0.36, 0.42, 0.13);
+            grass = mix(grass, dry, smoothstep(0.5, 0.78, broad.r) * 0.6);
+            grass = mix(grass, grass * vec3(0.55, 0.72, 0.5), smoothstep(0.52, 0.75, broad.a) * 0.75);
+            #ifndef PLAIN_GROUND
+              float nap = texture2D(uDetail, vWXZ * 0.71).g;
+              grass *= 0.72 + 0.34 * nap + 0.28 * close.r;
+              gNap = 1.0;
+            #endif
+            diffuseColor.rgb = grass;
+          } else {
+            // Wind-packed crust between softer, brighter drifts.
+            diffuseColor.rgb *= mix(vec3(0.9, 0.945, 1.0), vec3(1.0), smoothstep(0.3, 0.7, broad.r * 0.7 + close.r * 0.3));
+          }
+
+          // Bare rock, with snow or turf still lying on its ledges.
+          vec4 stone = vec4(uRock * 0.8, 0.0);
+          #ifdef PLAIN_GROUND
+            gRock = vStony;
+          #else
+            if (vStony > 0.02) stone = stoneAt(vGround, wn, uRock);
+            gRock = smoothstep(0.34, 0.56, vStony + (broad.g - 0.5) * 0.25 + (stone.a - 0.4) * 0.65);
+            if (vStony <= 0.02) gRock = 0.0;
+          #endif
+          gRock *= 1.0 - onTrack;
+          diffuseColor.rgb = mix(diffuseColor.rgb, stone.rgb, gRock);
+          gNap *= 1.0 - gRock;
+
+          // Lake ice: deep blue under white fractures and dustings of snow.
+          vec3 iceCol = vec3(0.13, 0.38, 0.62) * (0.8 + 0.4 * broad.r);
+          float veins = smoothstep(0.72, 0.98, broad.b) * 0.55 + smoothstep(0.8, 1.0, close.b) * 0.3;
+          iceCol = mix(iceCol, vec3(0.72, 0.88, 0.97), veins);
+          float dusting = smoothstep(0.55, 0.8, broad.a * 0.7 + close.r * 0.35);
+          iceCol = mix(iceCol, vec3(0.88, 0.94, 0.99), dusting * 0.7);
           diffuseColor.rgb = mix(diffuseColor.rgb, iceCol, iceAmt);
-          vec3 groomed = uTrackColor * (0.97 + 0.03 * sin(vLat * 7.0));
-          diffuseColor.rgb = mix(diffuseColor.rgb, groomed, onTrack * (1.0 - 0.75 * iceAmt));
+
+          // The groomed road: corduroy left by the piste machine, scuffed in places.
+          float rib = sin(vLat * 24.0);
+          float ribFade = 1.0 - smoothstep(0.12, 0.6, fwidth(vLat * 24.0) / 3.14159);
+          float worn = smoothstep(0.35, 0.65, broad.r * 0.6 + close.r * 0.4);
+          vec3 groomed = uTrackColor * (0.97 + 0.03 * sin(vLat * 2.2)) * (0.955 + 0.06 * worn);
+          groomed *= 1.0 + rib * 0.03 * ribFade * (1.0 - worn * 0.65);
+          diffuseColor.rgb = mix(diffuseColor.rgb, groomed, onTrack * (1.0 - 0.8 * iceAmt));
+          gRib = cos(vLat * 24.0) * 0.17 * ribFade * (1.0 - worn * 0.7) * onTrack * (1.0 - iceAmt);
+          gNap *= 1.0 - onTrack;
+
           // Patches of other ground showing through the snow road.
-          {
-            vec4 s = vSurf * onTrack;
-            vec3 sheet = vec3(0.2, 0.47, 0.74) * (0.9 + 0.1 * vnoise(vWXZ * 0.6));
+          vec4 s = vSurf * onTrack;
+          if (s.x + s.y + s.z + s.w > 0.001) {
+            vec3 sheet = mix(vec3(0.13, 0.4, 0.66), iceCol, 0.5) * (0.9 + 0.2 * vnoise(vWXZ * 0.6));
             float grit = vnoise(vWXZ * 3.1) * 0.6 + hash2(floor(vWXZ * 6.0)) * 0.4;
             vec3 shale = mix(vec3(0.2, 0.19, 0.18), vec3(0.43, 0.4, 0.36), grit);
             float slab = vnoise(vWXZ * 0.45);
-            float crack = smoothstep(0.06, 0.0, abs(fract(slab * 4.0) - 0.5));
-            vec3 stone = mix(vec3(0.36, 0.37, 0.4), vec3(0.52, 0.53, 0.55), vnoise(vWXZ * 1.4)) * (1.0 - 0.45 * crack);
+            float crack = smoothstep(0.55, 0.95, close.b);
+            vec3 slabs = mix(vec3(0.36, 0.37, 0.4), vec3(0.52, 0.53, 0.55), slab * 0.5 + vnoise(vWXZ * 1.4) * 0.5) * (1.0 - 0.45 * crack) * (0.75 + 0.5 * close.r);
             // Matted winter grass: mostly covered, with snow lying in the hollows and dry straw mixed in.
             float tuft = smoothstep(0.3, 0.5, vnoise(vWXZ * 0.55) * 0.55 + vnoise(vWXZ * 2.3) * 0.3 + vnoise(vWXZ * 9.0) * 0.15);
             vec3 turf = mix(vec3(0.19, 0.3, 0.12), vec3(0.36, 0.45, 0.2), vnoise(vWXZ * 1.7));
@@ -482,21 +567,90 @@ function makeSnowMaterial(track: Track, plain: boolean) {
             turf *= 0.84 + 0.32 * vnoise(vWXZ * 11.0);
             diffuseColor.rgb = mix(diffuseColor.rgb, sheet, s.x);
             diffuseColor.rgb = mix(diffuseColor.rgb, shale, s.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, stone, s.z);
+            diffuseColor.rgb = mix(diffuseColor.rgb, slabs, s.z);
             diffuseColor.rgb = mix(diffuseColor.rgb, turf, s.w * tuft);
+            gStones = max(s.y, s.z);
+            gRib *= 1.0 - max(max(s.x, s.y), max(s.z, s.w));
           }
-          float edge = smoothstep(vHW - 1.5, vHW - 1.25, d) * (1.0 - smoothstep(vHW - 0.55, vHW - 0.3, d));
+
+          // Edge lines, sprayed on: solid in the middle, speckled where the paint thins out.
+          float edge = smoothstep(vHW - 1.55, vHW - 1.25, d) * (1.0 - smoothstep(vHW - 0.6, vHW - 0.3, d));
+          #ifndef PLAIN_GROUND
+            edge = smoothstep(0.2, 0.62, edge - (1.0 - close.g) * 0.3 + (close.r - 0.5) * 0.25);
+          #endif
           diffuseColor.rgb = mix(diffuseColor.rgb, vLat > 0.0 ? uEdgeL : uEdgeR, edge * 0.85);
           float ca = chequer(uLineA, onTrack);
           float cb = chequer(uLineB, onTrack);
           float c = max(ca, cb);
-          if (c >= 0.0) diffuseColor.rgb = mix(vec3(0.05), vec3(0.97), c);
+          if (c >= 0.0) diffuseColor.rgb = mix(vec3(0.05), vec3(0.97), c) * (0.9 + 0.15 * close.r);
+
+          gTrack = onTrack;
+          gIce = max(iceAmt * (1.0 - dusting * 0.8) * (1.0 - onTrack * 0.15), s.x);
+          // Loose, sparkling snow: anywhere that is snow, and most of all off the road.
+          gLoose = (1.0 - gRock) * (1.0 - iceAmt) * (1.0 - edge) * (1.0 - max(max(s.x, s.y), max(s.z, s.w))) * (uMeadow > 0.5 ? onTrack : 1.0);
         }`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.32, max(smoothstep(0.35, 0.65, vIce), vSurf.x * (1.0 - smoothstep(vHW - 0.4, vHW + 0.4, abs(vLat)))));`,
+        roughnessFactor = mix(roughnessFactor, 0.16, gIce);`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        #ifndef PLAIN_GROUND
+        {
+          // Drifts and ripples, tilting the surface in world space; flattened where the road has been groomed.
+          vec2 slope = (texture2D(uRipple, vWXZ * 0.021).rg - 0.5) * 0.85 + (texture2D(uRipple, vWXZ * 0.12).rg - 0.5) * 0.7;
+          slope *= mix(gLoose, gLoose * 0.22, gTrack) + gIce * 0.05;
+          normal = normalize(normal + (viewMatrix * vec4(slope.x, 0.0, slope.y, 0.0)).xyz);
+          if (gRib != 0.0) {
+            // Which way is across the road: the direction vLat grows in, straight from the triangle.
+            vec3 px = dFdx(vGround);
+            vec3 pz = dFdy(vGround);
+            vec3 up = normalize(vGroundN);
+            vec3 r1 = cross(pz, up);
+            vec3 r2 = cross(up, px);
+            float det = dot(px, r1);
+            vec3 across = (dFdx(vLat) * r1 + dFdy(vLat) * r2) / (abs(det) < 1e-9 ? 1e-9 : det);
+            normal = tilted(normal, across * gRib);
+          }
+          if (gRock > 0.01) normal = tilted(normal, stoneSlope(vGround, normalize(vGroundN)) * 2.4 * gRock);
+          float grain = max(gNap * 1.3, gStones * 1.8);
+          if (grain > 0.0) {
+            vec2 g = texture2D(uSlope, vWXZ * 0.71).ba + texture2D(uSlope, vWXZ * 0.13).rg - 1.0;
+            normal = tilted(normal, vec3(g.x, 0.0, g.y) * grain);
+          }
+        }
+        #endif`,
+      )
+      .replace(
+        '#include <lights_fragment_maps>',
+        `#include <lights_fragment_maps>
+        #ifdef USE_ENVMAP
+          // Only ice mirrors the sky; the hemisphere light already covers the rest.
+          iblIrradiance = vec3(0.0);
+          radiance *= gIce;
+        #endif`,
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        #ifndef PLAIN_GROUND
+        {
+          // Glitter: single crystals that catch the sun from one angle and not the next. In shade there are none.
+          float near = smoothstep(26.0, 4.0, vViewPosition.z) * gLoose;
+          if (near > 0.0) {
+            vec2 cell = vWXZ * 34.0;
+            vec2 id = floor(cell);
+            float pick = hash2(id);
+            vec3 eye = normalize(vViewPosition);
+            float flash = fract(pick * 57.0 + dot(eye, vec3(5.1, 9.7, 3.3)) * 2.2);
+            float dotted = smoothstep(0.42, 0.1, length(fract(cell) - 0.5));
+            reflectedLight.directSpecular += reflectedLight.directDiffuse * step(0.975, pick) * smoothstep(0.86, 1.0, flash) * dotted * near * 5.0;
+          }
+        }
+        #endif`,
       );
   };
   return mat;

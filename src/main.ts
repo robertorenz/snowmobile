@@ -6,13 +6,13 @@ import { BUILTIN_TRACKS } from './tracks';
 import { TrackEditor } from './editor';
 import { loadCustomTracks, registerTrack, unregisterTrack, customSource, clean } from './custom';
 import { Podium } from './podium';
-import { World } from './world';
+import { softDot, World } from './world';
 import { Race, NetRace, RaceOptions, RACERS, AI_NAMES, RIDER_COLORS, aiSled } from './race';
 import { SLEDS, sledById, paintById, tunedSled, UPGRADE_PRICES, RACE_COINS, MEDAL_COINS, CUP_COINS } from './sleds';
 import { AIDriver } from './ai';
 import { QUALITY, Quality, QualityDef, detectQuality } from './quality';
 import { DIFFICULTIES } from './tracks';
-import { buildSledModel } from './sledModel';
+import { buildSledModel, setSledDetail, setSledSurroundings } from './sledModel';
 import { NetSession, StartMsg, GridEntry, cleanCode, cleanName } from './net';
 import { SLED, Sled } from './sled';
 import { Input } from './input';
@@ -74,6 +74,7 @@ class Game {
     // Graphics level: the saved choice, or a guess from the hardware the first time.
     this.quality = this.save.quality === 'auto' ? detectQuality() : this.save.quality;
     this.q = QUALITY[this.quality];
+    setSledDetail(this.quality !== 'low');
     this.scaleMax = Math.min(window.devicePixelRatio, this.q.pixelRatio);
     this.scale = this.scaleMax;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: this.q.antialias, powerPreference: 'high-performance' });
@@ -363,6 +364,8 @@ class Game {
         this.world?.dispose();
         // The same course, dressed for the season and time of day.
         this.world = new World({ ...def, theme: themeFor(def, cond) }, { ...surfaces }, this.q);
+        // What the paintwork and ice reflect. Skipped on low graphics.
+        if (this.quality !== 'low') this.world.buildReflections(this.renderer);
         this.worldKey = key;
       }
       const world = this.world!;
@@ -518,7 +521,8 @@ class Game {
     const key = new THREE.DirectionalLight(0xffffff, 2.6);
     key.position.set(3, 6, 4);
     scene.add(key);
-    const model = buildSledModel(paintById(this.save.paint).color, 0xf3f8fc, tunedSled(sledById(id), this.save.upgrades, this.save.stripe).shape);
+    const model = buildSledModel(paintById(this.save.paint).color, 0xf3f8fc, tunedSled(sledById(id), this.save.upgrades, this.save.stripe).shape, sledById(id).name);
+    setSledSurroundings(model, this.world?.env ?? null, 0.7);
     scene.add(model.group);
     const cam = new THREE.PerspectiveCamera(30, W / H, 0.1, 50);
     cam.position.set(4.4, 2.1, 3.6);
@@ -535,7 +539,11 @@ class Game {
       const mesh = o as THREE.Mesh;
       mesh.geometry?.dispose();
       const mat = mesh.material;
-      if (mat) for (const one of Array.isArray(mat) ? mat : [mat]) one.dispose();
+      if (!mat) return;
+      for (const one of Array.isArray(mat) ? mat : [mat]) {
+        (one as THREE.MeshStandardMaterial).map?.dispose();
+        one.dispose();
+      }
     });
     // The target holds linear light and is upside down: convert to display values the right way up.
     const canvas = document.createElement('canvas');
@@ -1358,13 +1366,17 @@ function addHeadlight(sled: Sled, dark = false) {
   return light;
 }
 
-/** Lamps that glow in the dark: a headlamp at the front, a red light at the tail. */
+/** Lamps that glow in the dark: a halo round each headlamp and the tail light. */
 function addLamps(sled: Sled) {
-  const front = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 6), new THREE.MeshBasicMaterial({ color: 0xfff3d0, fog: false }));
-  front.position.set(0, 0.8, 1.2);
-  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.1, 0.06), new THREE.MeshBasicMaterial({ color: 0xff2a2a, fog: false }));
-  tail.position.set(0, 0.7, -1.32);
-  sled.model.group.add(front, tail);
+  const { lamps, group } = sled.model;
+  const halo = (color: number, size: number, [x, y, z]: [number, number, number]) => {
+    const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: softDot(), color, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }));
+    glow.position.set(x, y, z);
+    glow.scale.setScalar(size);
+    group.add(glow);
+  };
+  for (const p of lamps.front) halo(0xfff3d0, 0.55, [p[0], p[1], p[2] + 0.08]);
+  halo(0xff2a2a, 0.5, [lamps.tail[0], lamps.tail[1], lamps.tail[2] - 0.06]);
 }
 
 const game = new Game();

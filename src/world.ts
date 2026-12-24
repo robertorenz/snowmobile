@@ -5,7 +5,13 @@ import { Terrain, RIVER_DEPTH, RIVER_WATER, CHASM_DEPTH } from './terrain';
 import { ALL_SURFACES } from './tracks';
 import type { TrackDef, Theme, SurfaceOptions } from './tracks';
 import { mulberry32 } from './util';
-import { makeNoise } from './noise';
+import { makeTreeSpecies, Forest } from './forest';
+import type { TreeSpecies } from './forest';
+import { makeRockGeometry, rockMaterial, waterMaterial } from './rocks';
+import { detailTexture } from './textures';
+import { makeMountains, skyMaterial } from './backdrop';
+import { kitMaterial } from './kit';
+import { barrierFrame, featherFlag, gateFrame, logGeometry, pickupGeometry, vehicleGeometry } from './props';
 import { Ambient } from './ambient';
 import { QUALITY, QualityDef } from './quality';
 import { SnowTrails } from './trails';
@@ -174,7 +180,10 @@ export class World {
   private auroraMat?: THREE.ShaderMaterial;
   private time = 0;
   readonly vehicles: Vehicle[] = [];
-  /** Clock for the wind in the trees. */
+  private forest: Forest | null = null;
+  /** The stone every rock, crag and tunnel is made of. */
+  rockMat!: THREE.MeshStandardMaterial;
+  /** Clock for the wind in the trees, the water and the clouds. */
   private wind = { value: 0 };
   readonly pickups: Pickup[] = [];
   /** Ploughs, rockfalls and rolling logs. */
@@ -212,6 +221,7 @@ export class World {
       this.track.ice[i] = sheet || this.terrain.iceAt(this.track.px[i], this.track.pz[i]) > 0.5 ? 1 : 0;
     }
     this.scene.add(this.terrain.mesh);
+    if (def.lake || !this.quality.plainGround) this.reflective(this.terrain.material, 1);
     this.trails = new SnowTrails(this, this.quality.snowTracks);
     if (this.trails.mesh) this.scene.add(this.trails.mesh);
     this.scene.add(this.spray.points);
@@ -232,8 +242,8 @@ export class World {
     sc.bottom = -75;
     sc.near = 10;
     sc.far = 420;
-    sun.shadow.bias = -0.0004;
-    sun.shadow.normalBias = 0.6;
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.08;
     this.scene.add(sun, sun.target);
 
     this.buildSky();
@@ -244,45 +254,8 @@ export class World {
 
   private buildSky() {
     const theme = this.theme;
-    const sky = new THREE.Mesh(
-      new THREE.SphereGeometry(5000, 24, 16),
-      new THREE.ShaderMaterial({
-        side: THREE.BackSide,
-        depthWrite: false,
-        fog: false,
-        uniforms: {
-          uTop: { value: new THREE.Color(theme.skyTop) },
-          uHorizon: { value: new THREE.Color(theme.skyHorizon) },
-          uSunDir: { value: new THREE.Vector3(...theme.sunDir).normalize() },
-          uSun: { value: new THREE.Color(theme.sun) },
-          uSunAmt: { value: theme.night ? 0.5 : theme.fogFar < 500 ? 0.0 : 1.0 },
-        },
-        vertexShader: `
-          varying vec3 vDir;
-          void main() {
-            vDir = normalize(position);
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }`,
-        fragmentShader: `
-          uniform vec3 uTop;
-          uniform vec3 uHorizon;
-          uniform vec3 uSunDir;
-          uniform vec3 uSun;
-          uniform float uSunAmt;
-          varying vec3 vDir;
-          void main() {
-            vec3 dir = normalize(vDir);
-            float h = pow(clamp(dir.y, 0.0, 1.0), 0.55);
-            vec3 col = mix(uHorizon, uTop, h);
-            float s = max(dot(dir, uSunDir), 0.0);
-            col += uSun * (pow(s, 600.0) * 3.0 + pow(s, 12.0) * 0.18) * uSunAmt;
-            gl_FragColor = vec4(col, 1.0);
-            #include <tonemapping_fragment>
-            #include <colorspace_fragment>
-          }`,
-      }),
-    );
-    this.skyMat = sky.material as THREE.ShaderMaterial;
+    const sky = new THREE.Mesh(new THREE.SphereGeometry(5000, 48, 24), skyMaterial(theme, this.quality.extras));
+    this.skyMat = sky.material;
     sky.renderOrder = -10;
     sky.frustumCulled = false;
     this.skyGroup.add(sky);
@@ -429,23 +402,7 @@ export class World {
     // --- Trees: several species, each instance its own size, lean and shade ---
     const detail = this.quality;
     const treeCount = Math.round(def.trees * detail.trees);
-    const species = detail.simpleTrees ? makeSimpleTrees(!theme.meadow) : makeTreeSpecies(!theme.meadow, !!theme.meadow, def.seed, !!theme.autumn);
-    const treeMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, flatShading: true, side: THREE.DoubleSide });
-    // The tops sway a little in the wind; the trunks stay put.
-    treeMat.onBeforeCompile = (shader) => {
-      shader.uniforms.uWind = this.wind;
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nuniform float uWind;')
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          #ifdef USE_INSTANCING
-            float gust = sin(uWind * 1.4 + instanceMatrix[3].x * 0.21 + instanceMatrix[3].z * 0.17);
-            transformed.x += gust * 0.0035 * position.y * position.y;
-            transformed.z += cos(uWind * 1.1 + instanceMatrix[3].x * 0.13) * 0.0022 * position.y * position.y;
-          #endif`,
-        );
-    };
+    const species = detail.simpleTrees ? makeSimpleTrees(!theme.meadow) : makeTreeSpecies(!!theme.meadow, def.seed, !!theme.autumn);
     const planted = species.map(() => [] as THREE.Matrix4[]);
     // Trees proper come first in the list; undergrowth (bushes, stumps, fallen logs) after.
     const firstLow = species.findIndex((sp) => sp.low);
@@ -498,29 +455,33 @@ export class World {
       planted[kind].push(new THREE.Matrix4().compose(v, q, s));
       low++;
     }
-    const shade = new THREE.Color();
+    const forest = detail.simpleTrees ? null : new Forest(this.scene, this.wind, theme.meadow ? 0 : 1, theme.snowTint, detail.antialias);
     species.forEach((sp, k) => {
-      if (!planted[k].length) return;
-      const trees = new THREE.InstancedMesh(sp.geo, treeMat, planted[k].length);
-      planted[k].forEach((mat, j) => {
-        trees.setMatrixAt(j, mat);
+      const tints = planted[k].map(() => {
         // Lighter or darker, a touch warmer or cooler, but always a green: red and blue never exceed it.
         // Undergrowth keeps its own colours: a green cast would spoil snow and berries.
         const g = sp.low ? 1 : 0.84 + rnd() * 0.3;
-        trees.setColorAt(j, sp.low ? shade.setRGB(1, 1, 1) : shade.setRGB(g * (0.9 + rnd() * 0.1), g, g * (0.88 + rnd() * 0.1)));
+        return sp.low ? new THREE.Color(1, 1, 1) : new THREE.Color(g * (0.9 + rnd() * 0.1), g, g * (0.88 + rnd() * 0.1));
       });
-      trees.castShadow = true;
-      trees.receiveShadow = true;
+      if (forest) {
+        forest.add(sp, planted[k], tints);
+        return;
+      }
+      if (!planted[k].length) return;
+      const trees = new THREE.InstancedMesh(sp.near, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, flatShading: true }), planted[k].length);
+      planted[k].forEach((mat, j) => {
+        trees.setMatrixAt(j, mat);
+        trees.setColorAt(j, tints[j]);
+      });
       trees.frustumCulled = false;
       this.scene.add(trees);
     });
+    this.forest = forest;
     // --- Rocks ---
     const rockCount = Math.round(160 * detail.rocks);
-    const rocks = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ color: 0x6b727b, roughness: 0.95, flatShading: true }),
-      rockCount,
-    );
+    const rockGeos = [1, 2, 3, 4].map((k) => makeRockGeometry(def.seed * 10 + k, detail.plainGround ? 2 : detail.rocks < 1 ? 5 : 7));
+    const rockMat = (this.rockMat = rockMaterial(theme.meadow ? 0x9a9080 : 0x7b838d, !theme.meadow, theme.snowTint, detail.plainGround));
+    const rocks = new THREE.InstancedMesh(makeRockGeometry(def.seed * 10 + 9, detail.plainGround ? 1 : 4), rockMat, rockCount);
     placed = 0;
     tries = 0;
     while (placed < rockCount && tries < rockCount * 60) {
@@ -545,8 +506,7 @@ export class World {
     // --- Marker poles along both edges ---
     const step = Math.max(1, Math.round(22 / track.ds));
     const poleCount = Math.ceil(track.n / step) * 2;
-    const poleGeo = new THREE.CylinderGeometry(0.07, 0.07, 2.2, 6);
-    poleGeo.translate(0, 1.1, 0);
+    const poleGeo = new THREE.LatheGeometry([[0.001, -0.3], [0.085, -0.3], [0.075, 1.2], [0.06, 2.12], [0.035, 2.2], [0.001, 2.21]].map(([r, y]) => new THREE.Vector2(r, y)), 8);
     const poles = new THREE.InstancedMesh(
       poleGeo,
       new THREE.MeshStandardMaterial({
@@ -582,11 +542,20 @@ export class World {
     }
     poles.count = placed;
     poles.frustumCulled = false;
+    poles.castShadow = true;
     this.scene.add(poles);
+    // Reflective sleeves, two to a pole.
+    const sleeve = mergeGeometries([1.55, 1.85].map((y) => new THREE.CylinderGeometry(0.082, 0.084, 0.16, 8).translate(0, y, 0)))!;
+    const sleeves = new THREE.InstancedMesh(sleeve, new THREE.MeshStandardMaterial({ color: 0xf6fafc, roughness: 0.25, emissive: 0xffffff, emissiveIntensity: theme.night ? 0.7 : 0.15 }), Math.max(1, placed));
+    for (let k = 0; k < placed; k++) {
+      poles.getMatrixAt(k, m);
+      sleeves.setMatrixAt(k, m);
+    }
+    sleeves.count = placed;
+    sleeves.frustumCulled = false;
+    this.scene.add(sleeves);
 
     // --- Rock outcrops beside the course ---
-    const rockGeos = [1, 2, 3].map((k) => makeRockGeometry(def.seed * 10 + k, !theme.meadow, theme.meadow ? 0x978e7e : 0x636a73));
-    const rockMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, flatShading: true });
     const cragCount = Math.round((def.crags ?? 60) * detail.rocks);
     const perGeo = rockGeos.map(() => [] as THREE.Matrix4[]);
     tries = 0;
@@ -635,13 +604,12 @@ export class World {
         emissiveMap: stripes,
         emissiveIntensity: theme.night ? 0.7 : 0.25,
       });
-      const iceMat = new THREE.MeshStandardMaterial({ color: 0x3f86c4, roughness: 0.3, flatShading: true });
-      const barkMat = new THREE.MeshStandardMaterial({ color: 0x4a3526, roughness: 0.95 });
-      const capMat = new THREE.MeshStandardMaterial({ color: theme.snowTint, roughness: 0.9 });
-      const barrierGeo = new THREE.BoxGeometry(2.5, 1.1, 0.55);
-      const boulderGeo = new THREE.DodecahedronGeometry(1, 0);
-      const logGeo = new THREE.CylinderGeometry(0.42, 0.5, 5.4, 9).rotateZ(Math.PI / 2);
-      const stubGeo = new THREE.CylinderGeometry(0.07, 0.11, 1.1, 5);
+      const iceMat = this.reflective(new THREE.MeshStandardMaterial({ color: 0x5aa6dc, roughness: 0.12, metalness: 0.15, emissive: 0x0d3c63, emissiveIntensity: 0.5 }));
+      const kitMat = kitMaterial();
+      const barrierGeo = new THREE.BoxGeometry(2.42, 0.98, 0.36);
+      const frameGeo = barrierFrame(!theme.meadow);
+      const boulderGeo = makeRockGeometry(def.seed * 10 + 7, detail.plainGround ? 1 : 5);
+      const logGeo = logGeometry(5.4, 0.46, true, !theme.meadow);
       const place = (mesh: THREE.Object3D) => {
         mesh.traverse((m) => {
           m.castShadow = true;
@@ -653,19 +621,7 @@ export class World {
         const y = terrain.height(o.x, o.z);
         if (o.kind === 'log') {
           // A fallen trunk lying across part of the course, with a few broken branch stubs.
-          const log = new THREE.Group();
-          log.add(new THREE.Mesh(logGeo, barkMat));
-          if (!theme.meadow) {
-            const cap = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.14, 0.5), capMat);
-            cap.position.y = 0.42;
-            log.add(cap);
-          }
-          for (const bx of [-1.7, -0.4, 1.2, 2.1]) {
-            const stub = new THREE.Mesh(stubGeo, barkMat);
-            stub.position.set(bx, 0.6, (bx * 7.3) % 0.3);
-            stub.rotation.set(((bx * 3.1) % 0.9) - 0.4, 0, ((bx * 5.7) % 0.8) - 0.4);
-            log.add(stub);
-          }
+          const log = new THREE.Mesh(logGeo, kitMat);
           const yaw = track.yawAt(o.idx) + o.angle;
           log.position.set(o.x, y + 0.42, o.z);
           // The trunk is built along X; turn it so it lies at o.angle to the direction of travel.
@@ -679,6 +635,7 @@ export class World {
         let mesh: THREE.Mesh;
         if (o.kind === 'barrier') {
           mesh = new THREE.Mesh(barrierGeo, barrierMat);
+          mesh.add(new THREE.Mesh(frameGeo, kitMat));
           mesh.position.set(o.x, y + 0.55, o.z);
           mesh.rotation.y = track.yawAt(o.idx);
         } else if (o.kind === 'rock') {
@@ -738,7 +695,7 @@ export class World {
       this.scene.add(mesh);
     };
     litter(makeGrassClump(def.seed), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide }), tufts, true);
-    litter(new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0x5a5b5e, roughness: 0.95, flatShading: true }), stones);
+    litter(makeRockGeometry(def.seed * 10 + 8, detail.plainGround ? 1 : 3), rockMaterial(0x6b7078, !theme.meadow, theme.snowTint, detail.plainGround, 0.12), stones);
 
     // --- Waterfalls ---
     for (const w of def.waterfalls ?? []) {
@@ -753,25 +710,26 @@ export class World {
       const fall = new THREE.Group();
       fall.position.set(x, terrain.height(x, z) - 0.8, z);
       fall.rotation.y = face;
-      // A wall of rock, lower and set back in the middle where the water comes over.
+      // A wall of rock, with a thin slab set back in the middle for the water to run down.
       for (let k = -2; k <= 2; k++) {
         const rock = new THREE.Mesh(rockGeos[(k + 2) % rockGeos.length], rockMat);
-        const hgt = height * (k === 0 ? 0.52 : 0.6 + rnd() * 0.25);
-        rock.scale.set(3.4 + rnd(), hgt, 3.2 + rnd());
-        rock.position.set(k * 3.3, hgt * 0.75, k === 0 ? -2.6 : -0.6 - Math.abs(k) * 0.5);
-        rock.rotation.y = rnd() * 6;
+        const hgt = height * (k === 0 ? 0.84 : 0.6 + rnd() * 0.25);
+        rock.scale.set((k === 0 ? 4.6 : 3.4) + rnd(), hgt, (k === 0 ? 1.4 : 3.2) + rnd());
+        rock.position.set(k * 3.1 + Math.sign(k) * 1.5, hgt * 0.6, k === 0 ? -1.4 : -0.6 - Math.abs(k) * 0.5);
+        const turn = rnd() * 6;
+        rock.rotation.y = k === 0 ? 0 : turn;
         rock.castShadow = true;
         rock.receiveShadow = true;
         fall.add(rock);
       }
       const water = new THREE.Mesh(new THREE.PlaneGeometry(4.2, height * 1.02, 1, 12), this.fallMaterial());
-      water.position.set(0, height * 0.5, 0.9);
+      water.position.set(0, height * 0.5, 1.5);
       water.rotation.x = -0.06;
       fall.add(water);
       if (!downstream) {
         const pool = new THREE.Mesh(
           new THREE.CircleGeometry(5.5, 20).rotateX(-Math.PI / 2),
-          new THREE.MeshStandardMaterial({ color: theme.meadow ? 0x2f7fb0 : 0x24597e, roughness: 0.12, metalness: 0.35 }),
+          this.water(),
         );
         pool.position.set(0, 1.0, 4.2);
         fall.add(pool);
@@ -815,14 +773,7 @@ export class World {
       geo.computeVertexNormals();
       const water = new THREE.Mesh(
         geo,
-        new THREE.MeshStandardMaterial({
-          color: theme.meadow ? 0x2f7fb0 : 0x24597e,
-          roughness: 0.12,
-          metalness: 0.35,
-          transparent: true,
-          opacity: 0.9,
-          side: THREE.DoubleSide,
-        }),
+        this.water(),
       );
       water.receiveShadow = true;
       this.scene.add(water);
@@ -834,41 +785,13 @@ export class World {
     this.buildPickups();
 
     // --- Start / finish gates ---
+    if (detail.extras) this.buildStartBoards();
     this.scene.add(this.makeGate(track.startIdx, track.closed ? 'START / FINISH' : 'START'));
     if (!track.closed) this.scene.add(this.makeGate(track.finishIdx, 'FINISH'));
 
     // --- Distant peaks ---
     if (theme.fogFar > 600) {
-      const cx = terrain.minX + terrain.sizeX / 2;
-      const cz = terrain.minZ + terrain.sizeZ / 2;
-      const rx = terrain.sizeX / 2 + 500;
-      const rz = terrain.sizeZ / 2 + 500;
-      const peakColor = new THREE.Color(theme.snowTint).lerp(new THREE.Color(theme.fog), 0.55);
-      const peakMat = new THREE.MeshLambertMaterial({ color: peakColor, flatShading: true, fog: false });
-      const count = 46;
-      const peaks = new THREE.InstancedMesh(new THREE.ConeGeometry(1, 1, 7, 3), peakMat, count);
-      const jag = peaks.geometry.attributes.position;
-      for (let i = 0; i < jag.count; i++) {
-        if (jag.getY(i) < 0.49) {
-          jag.setX(i, jag.getX(i) * (0.8 + rnd() * 0.5));
-          jag.setZ(i, jag.getZ(i) * (0.8 + rnd() * 0.5));
-        }
-      }
-      peaks.geometry.computeVertexNormals();
-      for (let i = 0; i < count; i++) {
-        const a = (i / count) * Math.PI * 2 + rnd() * 0.1;
-        const out = 1 + rnd() * 0.5;
-        const x = cx + Math.cos(a) * rx * out;
-        const z = cz + Math.sin(a) * rz * out;
-        const h = 320 + rnd() * 420;
-        const base = terrain.height(x, z) - 80;
-        q.setFromAxisAngle(yAxis, rnd() * 6);
-        s.set(260 + rnd() * 260, h, 260 + rnd() * 260);
-        v.set(x, base + h / 2, z);
-        peaks.setMatrixAt(i, m.compose(v, q, s));
-      }
-      peaks.frustumCulled = false;
-      this.scene.add(peaks);
+      this.scene.add(makeMountains(terrain, def, detail.trees === 1));
     }
   }
 
@@ -878,12 +801,7 @@ export class World {
     const gate = new THREE.Group();
     const span = hw * 2 + 4;
     const postMat = new THREE.MeshStandardMaterial({ color: 0x18344f, roughness: 0.6, metalness: 0.3 });
-    for (const side of [1, -1]) {
-      const post = new THREE.Mesh(new THREE.BoxGeometry(0.6, 8, 0.6), postMat);
-      post.position.set((side * span) / 2, 4, 0);
-      post.castShadow = true;
-      gate.add(post);
-    }
+    gate.add(gateFrame(span, !this.theme.meadow, this.reflective(kitMaterial(), 0.6)));
     const c = document.createElement('canvas');
     c.width = 1024;
     c.height = 96;
@@ -906,7 +824,7 @@ export class World {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
     const faceMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.7, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.35 });
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(span + 0.6, span * 0.094, 0.5), [
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(span - 1.1, span * 0.082, 0.7), [
       postMat,
       postMat,
       postMat,
@@ -914,7 +832,7 @@ export class World {
       faceMat,
       faceMat,
     ]);
-    beam.position.y = 7.4;
+    beam.position.y = 7.35;
     beam.castShadow = true;
     gate.add(beam);
 
@@ -922,6 +840,103 @@ export class World {
     // Local +Z of the beam faces along the track, so racers read the banner head-on.
     gate.rotation.y = track.yawAt(idx) + Math.PI;
     return gate;
+  }
+
+  /** Sponsor boards and feather banners down both sides of the start straight, in front of the crowd. */
+  private buildStartBoards() {
+    const { track, terrain, theme } = this;
+    const c = document.createElement('canvas');
+    c.width = 1024;
+    c.height = 512;
+    const g = c.getContext('2d')!;
+    // Four boards, one to a row, all from the game's own palette.
+    const boards: [string, string, string, string][] = [
+      ['POWDER RUSH', '#12283d', '#f6a821', '#1ea7e1'],
+      ['SNOWMOBILE RACING', '#f3f8fc', '#12283d', '#f6a821'],
+      ['RIDE THE SNOW', '#1ea7e1', '#ffffff', '#12283d'],
+      ['POWDER RUSH', '#f6a821', '#12283d', '#ffffff'],
+    ];
+    boards.forEach(([text, bg, fg, trim], i) => {
+      const y = i * 128;
+      g.fillStyle = bg;
+      g.fillRect(0, y, 1024, 128);
+      g.fillStyle = trim;
+      for (const x of [0, 26, 950, 976]) {
+        g.beginPath();
+        g.moveTo(x + 22, y);
+        g.lineTo(x + 38, y);
+        g.lineTo(x + 16, y + 128);
+        g.lineTo(x, y + 128);
+        g.fill();
+      }
+      g.fillStyle = fg;
+      g.font = 'italic 900 84px "Segoe UI", Arial, sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(text, 512, y + 69, 820);
+    });
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
+    const pos: number[] = [];
+    const uv: number[] = [];
+    const flags = [0xf6a821, 0x1ea7e1, 0xd8343a].map((color) => ({ geo: featherFlag(color), at: [] as THREE.Matrix4[] }));
+    // Whole boards, each spanning as many samples as make about six metres.
+    const step = Math.max(1, Math.round(6 / track.ds));
+    const spot = (i: number, side: number, off: number) => {
+      const x = track.px[i] + track.lx[i] * side * (track.hw[i] + off);
+      const z = track.pz[i] + track.lz[i] * side * (track.hw[i] + off);
+      return new THREE.Vector3(x, terrain.height(x, z), z);
+    };
+    let n = 0;
+    for (let k = -4 * step; k <= 7 * step; k += step) {
+      // Leave a gap for the gate itself.
+      if (Math.abs(k) * track.ds < 5) continue;
+      const i = track.wrap(track.startIdx + k);
+      const j = track.wrap(track.startIdx + k + step);
+      if (track.walled[i] || track.walled[j]) continue;
+      if (!track.closed && (track.startIdx + k < 0 || track.startIdx + k + step >= track.n)) continue;
+      n++;
+      for (const side of [1, -1]) {
+        const a = spot(i, side, 1.9);
+        const b = spot(j, side, 1.9);
+        if (terrain.wetAt(a.x, a.z) > 0 || terrain.wetAt(b.x, b.z) > 0) continue;
+        a.lerp(b, 0.02);
+        const row = (n + (side > 0 ? 0 : 2)) % 4;
+        const v1 = 1 - row / 4;
+        const v0 = v1 - 0.25;
+        // Read from the road: left to right is up the course on one side, and back down it on the other.
+        const [l, r] = side > 0 ? [a, b] : [b, a];
+        const lean = side * 0.12;
+        const top = (p: THREE.Vector3) => [p.x + track.lx[i] * lean, p.y + 0.98, p.z + track.lz[i] * lean];
+        const low = (p: THREE.Vector3) => [p.x, p.y + 0.06, p.z];
+        for (const [p, u, v] of [[low(l), 0, v0], [low(r), 1, v0], [top(l), 0, v1], [low(r), 1, v0], [top(r), 1, v1], [top(l), 0, v1]] as const) {
+          pos.push(...p);
+          uv.push(u, v);
+        }
+        if (n % 2 === 0) {
+          const f = spot(i, side, 2.4);
+          flags[(n / 2 + (side > 0 ? 0 : 1)) % 3].at.push(new THREE.Matrix4().makeRotationY(track.yawAt(i)).setPosition(f));
+        }
+      }
+    }
+    if (!pos.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.6, side: THREE.DoubleSide, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: theme.night ? 0.45 : 0.08 }));
+    mesh.castShadow = mesh.receiveShadow = true;
+    this.scene.add(mesh);
+    const cloth = kitMaterial();
+    cloth.side = THREE.DoubleSide;
+    for (const f of flags) {
+      if (!f.at.length) continue;
+      const inst = new THREE.InstancedMesh(f.geo, cloth, f.at.length);
+      f.at.forEach((mat, k) => inst.setMatrixAt(k, mat));
+      inst.castShadow = true;
+      this.scene.add(inst);
+    }
   }
 
   /**
@@ -982,7 +997,7 @@ export class World {
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: { uTime: { value: 0 }, uDetail: { value: detailTexture() } },
       vertexShader: `
         varying vec2 vUv;
         void main() {
@@ -991,14 +1006,20 @@ export class World {
         }`,
       fragmentShader: `
         uniform float uTime;
+        uniform sampler2D uDetail;
         varying vec2 vUv;
         void main() {
-          float strand = sin(vUv.x * 46.0 + sin(vUv.y * 7.0 - uTime * 3.0) * 1.8) * 0.5 + 0.5;
-          float streak = fract(vUv.y * 3.0 + uTime * 0.85 + sin(vUv.x * 23.0) * 0.35);
-          float foam = smoothstep(0.25, 0.0, vUv.y);
-          vec3 col = mix(vec3(0.5, 0.74, 0.9), vec3(1.0), clamp(strand * 0.55 + streak * 0.35 + foam, 0.0, 1.0));
-          float edge = smoothstep(0.0, 0.14, vUv.x) * (1.0 - smoothstep(0.86, 1.0, vUv.x));
-          gl_FragColor = vec4(col, edge * (0.72 + 0.28 * streak));
+          // Long threads of water, two layers falling at different speeds and gathering pace as they drop.
+          float drop = 1.0 - vUv.y;
+          float fall = drop * (0.75 + 0.25 * drop);
+          float threads = texture2D(uDetail, vec2(vUv.x * 0.85, 0.16 * fall - uTime * 0.13)).r;
+          float strands = texture2D(uDetail, vec2(vUv.x * 2.1 + 0.4, 0.3 * fall - uTime * 0.21)).g;
+          float white = clamp(threads * 0.75 + strands * 0.55 + smoothstep(0.75, 1.0, drop) * 0.6 - 0.1, 0.0, 1.0);
+          vec3 col = mix(vec3(0.42, 0.66, 0.82), vec3(1.0), white);
+          float ragged = (threads - 0.5) * 0.12;
+          float edge = smoothstep(0.02, 0.17, vUv.x + ragged) * smoothstep(0.02, 0.17, 1.0 - vUv.x + ragged);
+          float lip = smoothstep(0.0, 0.07, drop + (strands - 0.5) * 0.05);
+          gl_FragColor = vec4(col, edge * lip * (0.62 + 0.38 * white));
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
@@ -1024,13 +1045,8 @@ export class World {
   private buildPickups() {
     const { track, def } = this;
     const rnd = mulberry32(def.seed * 613 + 1);
-    const glow = (color: number) => new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.7, roughness: 0.35, metalness: 0.3 });
-    const make: Record<Pickup['kind'], () => THREE.Object3D> = {
-      boost: () => new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 1.0, 12), glow(0xf6a821)),
-      shield: () => new THREE.Mesh(new THREE.OctahedronGeometry(0.62), glow(0x1ea7e1)),
-      snowball: () => new THREE.Mesh(new THREE.IcosahedronGeometry(0.5, 1), glow(0xe9f2f8)),
-      repair: () => new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 0.8), glow(0x2fbf71)),
-    };
+    const mat = this.reflective(kitMaterial(), 0.6);
+    const shapes = { boost: pickupGeometry('boost'), shield: pickupGeometry('shield'), snowball: pickupGeometry('snowball'), repair: pickupGeometry('repair') };
     const kinds: Pickup['kind'][] = ['boost', 'snowball', 'repair', 'shield', 'boost', 'snowball', 'repair'];
     const from = track.startS + 150;
     const to = (track.closed ? track.length : track.finishIdx * track.ds) - 60;
@@ -1043,7 +1059,7 @@ export class World {
       const x = track.px[i] + track.lx[i] * lat;
       const z = track.pz[i] + track.lz[i] * lat;
       const kind = kinds[k++ % kinds.length];
-      const mesh = make[kind]();
+      const mesh = new THREE.Mesh(shapes[kind], mat);
       mesh.scale.setScalar(1.35);
       const y = this.ground(x, z, i) + 1.15;
       mesh.position.set(x, y, z);
@@ -1109,7 +1125,7 @@ export class World {
       }
     }
 
-    const rockOut = new THREE.MeshStandardMaterial({ color: theme.meadow ? 0x8a8273 : 0x59606a, roughness: 0.95, flatShading: true });
+    const rockOut = this.rockMat;
     const dark = new THREE.MeshStandardMaterial({ color: 0x1c2229, roughness: 0.9, side: THREE.BackSide });
     const lampMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffc56b, emissiveIntensity: 3 });
     for (const [a, b] of track.tunnelSpans) {
@@ -1204,13 +1220,7 @@ export class World {
         if (c.kind === 'drawbridge') this.buildDrawbridge(c, node);
         const water = new THREE.Mesh(
           new THREE.PlaneGeometry(190, c.half * 2 + 8).rotateX(-Math.PI / 2),
-          new THREE.MeshStandardMaterial({
-            color: theme.meadow ? 0x2f7fb0 : 0x24597e,
-            roughness: 0.12,
-            metalness: 0.35,
-            transparent: true,
-            opacity: 0.9,
-          }),
+          this.water(),
         );
         water.position.y = -RIVER_DEPTH + RIVER_WATER;
         node.add(water);
@@ -1277,6 +1287,7 @@ export class World {
           node.add(mouth);
         }
 
+        const traffic = this.reflective(kitMaterial(), 0.7);
         const colors = [0xc0392b, 0x2471a3, 0xe5e8ea, 0x1e8449, 0xd68910, 0x34495e];
         const count = 6;
         for (let k = 0; k < count; k++) {
@@ -1284,22 +1295,8 @@ export class World {
           const truck = rnd() < 0.35;
           const length = truck ? 7.5 : 4.2;
           const height = truck ? 2.3 : 1.5;
-          const mesh = new THREE.Group();
-          const bodyMat = new THREE.MeshStandardMaterial({ color: colors[k % colors.length], roughness: 0.4, metalness: 0.3 });
-          const body = new THREE.Mesh(new THREE.BoxGeometry(length, height * (truck ? 0.85 : 0.5), 2), bodyMat);
-          body.position.y = height * (truck ? 0.55 : 0.4);
-          const cabin = new THREE.Mesh(
-            new THREE.BoxGeometry(length * (truck ? 0.22 : 0.5), height * 0.45, 1.8),
-            new THREE.MeshStandardMaterial({ color: 0x1a222b, roughness: 0.2, metalness: 0.4 }),
-          );
-          cabin.position.set(truck ? length * 0.36 : -0.2, height * (truck ? 0.5 : 0.78), 0);
-          const lights = new THREE.Mesh(
-            new THREE.BoxGeometry(0.1, 0.2, 1.6),
-            new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff2c4, emissiveIntensity: 2.5 }),
-          );
-          lights.position.set(length / 2, height * 0.3, 0);
-          body.castShadow = cabin.castShadow = true;
-          mesh.add(body, cabin, lights);
+          const mesh = new THREE.Mesh(vehicleGeometry(truck, colors[k % colors.length], length, height), traffic);
+          mesh.castShadow = true;
           // Meshes are built facing +X; oncoming traffic is turned around.
           mesh.rotation.y = yaw + (lane > 0 ? 0 : Math.PI);
           this.scene.add(mesh);
@@ -1446,6 +1443,7 @@ export class World {
     mix(th.skyTop, 0x030814, u.uTop.value);
     mix(th.skyHorizon, 0x10304c, u.uHorizon.value);
     u.uSunAmt.value = 1 - k * 0.8;
+    u.uCloud.value = 1 - k * 0.88;
     const fog = this.scene.fog as THREE.Fog;
     mix(th.fog, 0x0c2439, fog.color);
     (this.scene.background as THREE.Color).copy(fog.color);
@@ -1455,6 +1453,58 @@ export class World {
     mix(th.ambientGround, 0x1d3a55, this.hemi.groundColor);
     this.hemi.intensity = th.ambientIntensity * (1 - 0.4 * k);
     if (this.starMat) this.starMat.opacity = Math.max(0, k * 1.6 - 0.6);
+  }
+
+  private waterMat?: THREE.MeshStandardMaterial;
+
+  /** The surface of every river and pool. */
+  private water() {
+    return (this.waterMat ??= waterMaterial(this.theme.meadow ? 0x1f6c94 : 0x1c4c6e, this.wind, this.envRef, this.quality.plainGround));
+  }
+
+  /** Has a material reflect the sky once the reflections have been photographed. */
+  reflective<T extends THREE.MeshStandardMaterial>(mat: T, strength = 0.8): T {
+    mat.envMapIntensity = strength;
+    this.shiny.push(mat);
+    return mat;
+  }
+  private shiny: THREE.MeshStandardMaterial[] = [];
+  private envRef: { value: THREE.Texture | null } = { value: null };
+
+  /** The sky and snow as seen in anything shiny. Null until built, and on low graphics. */
+  get env() {
+    return this.envRef.value;
+  }
+  private envTarget?: THREE.WebGLRenderTarget;
+
+  /** Photographs the sky over a plain snowfield, for paint, glass and ice to reflect. */
+  buildReflections(renderer: THREE.WebGLRenderer) {
+    const room = new THREE.Scene();
+    const sky = new THREE.Mesh(new THREE.SphereGeometry(50, 32, 20), this.skyMat);
+    const dim = this.theme.night ? 0.12 : 0.62;
+    const ground = new THREE.Mesh(
+      new THREE.SphereGeometry(40, 32, 8, 0, Math.PI * 2, Math.PI * 0.51, Math.PI * 0.49),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(this.theme.snowTint).multiplyScalar(dim), side: THREE.BackSide }),
+    );
+    // A dark band of forest along the horizon gives curved panels a line to bend.
+    const trees = new THREE.Mesh(
+      new THREE.CylinderGeometry(39, 39, 7, 40, 1, true),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(this.theme.meadow ? 0x33502f : 0x3c5260).multiplyScalar(this.theme.night ? 0.15 : 0.7), side: THREE.BackSide }),
+    );
+    trees.position.y = 1.5;
+    room.add(sky, ground, trees);
+    const maker = new THREE.PMREMGenerator(renderer);
+    this.envTarget?.dispose();
+    this.envTarget = maker.fromScene(room, 0.015, 0.1, 200);
+    const env = (this.envRef.value = this.envTarget.texture);
+    for (const m of this.shiny) {
+      m.envMap = env;
+      m.needsUpdate = true;
+    }
+    maker.dispose();
+    for (const m of [sky, ground, trees]) m.geometry.dispose();
+    ground.material.dispose();
+    trees.material.dispose();
   }
 
   /** Per-frame upkeep: keep sky, snowfall and shadows centred on the action. */
@@ -1474,6 +1524,8 @@ export class World {
     this.spray.update(dt);
     this.ambient.update(dt);
     this.wind.value = this.time;
+    this.skyMat.uniforms.uTime.value = this.time;
+    this.forest?.update(focus, camera.position);
 
     // Weather drifts: every few minutes the air thickens and the snow comes down harder, then clears again.
     const fog = this.scene.fog as THREE.Fog;
@@ -1496,6 +1548,8 @@ export class World {
   }
 
   dispose() {
+    this.envTarget?.dispose();
+    this.forest?.dispose();
     this.scene.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (mesh.geometry) mesh.geometry.dispose();
@@ -1508,46 +1562,6 @@ export class World {
       }
     });
   }
-}
-
-/**
- * A rough boulder about one unit across, coloured per face: bare rock with
- * darker bands on the sides and (in winter) snow lying on anything that faces up.
- */
-function makeRockGeometry(seed: number, snowy: boolean, rockHex: number) {
-  const noise = makeNoise(seed);
-  const geo = new THREE.IcosahedronGeometry(1, 1);
-  const p = geo.attributes.position;
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i);
-    const y = p.getY(i);
-    const z = p.getZ(i);
-    // Displacement depends only on position, so faces that share a corner stay joined.
-    const d = 1 + 0.32 * noise.noise2(x * 1.7 + y * 2.3, z * 1.9 - y * 1.1) + 0.14 * noise.noise2(x * 4.1 - z * 3.3, y * 4.7);
-    // Flatten the underside so it sits on the ground.
-    p.setXYZ(i, x * d, Math.max(y * d, -0.45), z * d);
-  }
-  geo.computeVertexNormals();
-  const n = geo.attributes.normal;
-  const rock = new THREE.Color(rockHex);
-  const snow = new THREE.Color(0xf1f6fa);
-  const c = new Float32Array(p.count * 3);
-  const tmp = new THREE.Color();
-  for (let i = 0; i < p.count; i += 3) {
-    // One colour per triangle, from its facing and height.
-    const up = n.getY(i);
-    const y = (p.getY(i) + p.getY(i + 1) + p.getY(i + 2)) / 3;
-    const band = 0.78 + 0.22 * Math.sin(y * 6.0 + noise.noise2(p.getX(i) * 2, p.getZ(i) * 2) * 2);
-    tmp.copy(rock).multiplyScalar(band);
-    if (snowy && up > 0.45) tmp.lerp(snow, Math.min(1, (up - 0.45) * 3.5));
-    for (let k = 0; k < 3; k++) {
-      c[(i + k) * 3] = tmp.r;
-      c[(i + k) * 3 + 1] = tmp.g;
-      c[(i + k) * 3 + 2] = tmp.b;
-    }
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(c, 3));
-  return geo;
 }
 
 /**
@@ -1638,416 +1652,5 @@ function makeSimpleTrees(frosted: boolean): TreeSpecies[] {
     cone.translate(0, y + h / 2, 0);
     parts.push(cone);
   }
-  return [{ name: 'pine', geo: mergeGeometries(parts)!.toNonIndexed(), share: 1 }];
-}
-
-/** One kind of tree, and how much of the forest it makes up. */
-interface TreeSpecies {
-  name: string;
-  /** Undergrowth rather than a tree: planted by its own rules, and not solid. */
-  low?: boolean;
-  geo: THREE.BufferGeometry;
-  share: number;
-}
-
-type V3 = [number, number, number];
-
-/**
- * The forest's species, each with its own silhouette:
- *
- * - Spruce: broad and dense, boughs to the ground.
- * - Douglas fir: very tall and narrow, dark, with long drooping boughs.
- * - White pine: a long bare trunk under open, level whorls of branches.
- * - Young fir: a small conifer.
- * - Tamarack (larch): a slim, airy conifer that sheds its needles, so it stands bare in winter.
- * - Elm: a trunk that divides into limbs fanning up and out like a vase.
- * - Birch: slender, with white bark and fine upswept branches.
- *
- * Tamarack, elm and birch are bare with snow on them on winter tracks and in
- * leaf on the meadow tracks.
- */
-function makeTreeSpecies(frosted: boolean, meadow: boolean, seed: number, autumn = false): TreeSpecies[] {
-  /** A leaf colour: its summer green, or what it turns in autumn. */
-  const turn = (green: number, fall: number) => new THREE.Color(autumn ? fall : green);
-  const rnd = mulberry32(seed * 419 + 3);
-  const bark = new THREE.Color(0x4a3628);
-  const frost = new THREE.Color(0xeaf2f8);
-  const noise = makeNoise(seed + 77);
-
-  /** Collects loose triangles with a colour per corner. */
-  const mesher = () => {
-    const pos: number[] = [];
-    const col: number[] = [];
-    const tri = (a: number[], b: number[], c: number[], ca: THREE.Color, cb: THREE.Color, cc: THREE.Color) => {
-      pos.push(...a, ...b, ...c);
-      col.push(ca.r, ca.g, ca.b, cb.r, cb.g, cb.b, cc.r, cc.g, cc.b);
-    };
-    /** A tapering stick between two points: trunks, limbs and twigs. */
-    const stick = (a: V3, b: V3, r0: number, r1: number, c0: THREE.Color, c1: THREE.Color = c0, sides = 4) => {
-      const d = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]).normalize();
-      const u = new THREE.Vector3(Math.abs(d.y) > 0.9 ? 1 : 0, Math.abs(d.y) > 0.9 ? 0 : 1, 0).cross(d).normalize();
-      const w = new THREE.Vector3().crossVectors(d, u);
-      const at = (p: V3, r: number, k: number) => {
-        const ang = (k / sides) * Math.PI * 2;
-        const cx = Math.cos(ang) * r;
-        const cy = Math.sin(ang) * r;
-        return [p[0] + u.x * cx + w.x * cy, p[1] + u.y * cx + w.y * cy, p[2] + u.z * cx + w.z * cy];
-      };
-      for (let k = 0; k < sides; k++) {
-        const a0 = at(a, r0, k);
-        const a1 = at(a, r0, k + 1);
-        const b0 = at(b, r1, k);
-        const b1 = at(b, r1, k + 1);
-        tri(a0, b0, a1, c0, c1, c0);
-        tri(a1, b0, b1, c0, c1, c1);
-      }
-    };
-    /** A lumpy ball of foliage. */
-    const clump = (c: V3, size: number, squash: number, color: THREE.Color) => {
-      const blob = new THREE.IcosahedronGeometry(1, 0);
-      const p = blob.attributes.position;
-      const shift = rnd() * 9;
-      for (let i = 0; i < p.count; i += 3) {
-        const pts: number[][] = [];
-        for (let j = 0; j < 3; j++) {
-          const x = p.getX(i + j);
-          const y = p.getY(i + j);
-          const z = p.getZ(i + j);
-          const d = size * (1 + 0.3 * noise.noise2(x * 2.1 + y * 1.7 + shift, z * 2.3 - y));
-          pts.push([c[0] + x * d, c[1] + y * d * squash, c[2] + z * d]);
-        }
-        // Sunlit on top, shaded underneath.
-        const up = ((pts[0][1] + pts[1][1] + pts[2][1]) / 3 - c[1]) / (size * squash);
-        const shade = color.clone().multiplyScalar(0.74 + 0.36 * Math.max(-0.4, up) + rnd() * 0.1);
-        tri(pts[0], pts[1], pts[2], shade, shade, shade);
-      }
-    };
-    const build = () => {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-      geo.computeVertexNormals();
-      return geo;
-    };
-    return { tri, stick, clump, build };
-  };
-  type Mesher = ReturnType<typeof mesher>;
-
-  /**
-   * A conifer: tiers of boughs up a tapering trunk. Each tier is a ragged
-   * skirt of pointed branches. `overlap` sets how far each tier hangs over
-   * the one below (high is dense, low leaves the trunk showing between
-   * whorls); `droop` how far the tips hang (negative lifts them).
-   */
-  const conifer = (o: {
-    tiers: number;
-    base: number;
-    top: number;
-    height: number;
-    bare: number;
-    droop: number;
-    green: number;
-    overlap?: number;
-    boughs?: number;
-    trunk?: number;
-    snow?: number;
-  }) => {
-    const m = mesher();
-    const green = new THREE.Color(o.green);
-    const deep = green.clone().multiplyScalar(0.55);
-    const snow = o.snow ?? 1;
-    // Where snow lies: heavy near the trunk on each bough, thin at the tips.
-    const crest = frosted ? green.clone().lerp(frost, 0.72 * snow) : green.clone().multiplyScalar(1.25);
-    const mid = frosted ? green.clone().lerp(frost, 0.26 * snow) : green.clone().multiplyScalar(1.08);
-    const tip = frosted ? green.clone().lerp(frost, 0.04) : green.clone();
-    m.stick([0, 0, 0], [0, o.height * 0.96, 0], o.trunk ?? 0.2, 0.03, bark, bark, 6);
-    const span = o.height - o.bare;
-    const tierH = (span / o.tiers) * (o.overlap ?? 1.75);
-    for (let t = 0; t < o.tiers; t++) {
-      const f = t / (o.tiers - 1);
-      const r = (o.base + (o.top - o.base) * f) * (0.88 + rnd() * 0.24);
-      const y = o.bare + f * (span - tierH * 0.62);
-      const apex = [(rnd() - 0.5) * 0.06, y + tierH, (rnd() - 0.5) * 0.06];
-      const boughs = Math.max(5, Math.round((o.boughs ?? 11) - f * 4));
-      const ring: number[][] = [];
-      const twist = rnd() * Math.PI;
-      for (let k = 0; k < boughs * 2; k++) {
-        const ang = twist + ((k + (rnd() - 0.5) * 0.5) / (boughs * 2)) * Math.PI * 2;
-        // Even points are bough tips; odd points are the notches between boughs.
-        const out = k % 2 === 0;
-        const rr = out ? r * (0.82 + rnd() * 0.34) : r * (0.5 + rnd() * 0.12);
-        const yy = out ? y - o.droop * r * (0.5 + rnd() * 0.7) : y + tierH * 0.13;
-        ring.push([Math.cos(ang) * rr, yy, Math.sin(ang) * rr]);
-      }
-      const under = [0, y + tierH * 0.3, 0];
-      for (let k = 0; k < ring.length; k++) {
-        const a = ring[k];
-        const b = ring[(k + 1) % ring.length];
-        m.tri(apex, b, a, crest, k % 2 === 0 ? mid : tip, k % 2 === 0 ? tip : mid);
-        m.tri(under, a, b, deep, deep, deep);
-      }
-    }
-    return m.build();
-  };
-
-  /**
-   * Grows a branch and its offshoots. Each generation is shorter, thinner
-   * and splays further from its parent; `lift` bends growth back toward the
-   * sky. Whatever `tip` does (leaves, snow, nothing) happens at the ends.
-   */
-  const grow = (
-    m: Mesher,
-    from: V3,
-    dir: THREE.Vector3,
-    len: number,
-    r: number,
-    depth: number,
-    o: { kids: number; spread: number; shrink: number; lift: number; wood: THREE.Color; tip?: (p: V3, size: number) => void },
-  ) => {
-    const to: V3 = [from[0] + dir.x * len, from[1] + dir.y * len, from[2] + dir.z * len];
-    // Snow sits along the top of bare limbs.
-    const upper = frosted && !meadow && dir.y < 0.75 ? o.wood.clone().lerp(frost, 0.55) : o.wood;
-    m.stick(from, to, r, r * 0.62, o.wood, upper, depth > 1 ? 4 : 3);
-    if (depth === 0) {
-      o.tip?.(to, len);
-      return;
-    }
-    for (let k = 0; k < o.kids; k++) {
-      const around = (k / o.kids) * Math.PI * 2 + rnd() * 1.2;
-      const side = new THREE.Vector3(Math.cos(around), 0, Math.sin(around));
-      const next = dir.clone().multiplyScalar(Math.cos(o.spread)).addScaledVector(side, Math.sin(o.spread) * (0.7 + rnd() * 0.6));
-      next.y += o.lift;
-      next.normalize();
-      // Offshoots leave from the outer part of the limb, not all from its very end.
-      const s = 0.62 + rnd() * 0.38;
-      const base: V3 = [from[0] + dir.x * len * s, from[1] + dir.y * len * s, from[2] + dir.z * len * s];
-      grow(m, base, next, len * o.shrink * (0.85 + rnd() * 0.3), r * 0.6, depth - 1, o);
-    }
-  };
-
-  const up = new THREE.Vector3(0, 1, 0);
-
-  /** Elm: a stout trunk dividing into limbs that fan up and out, so the crown is widest at the top. */
-  const elm = () => {
-    const m = mesher();
-    const wood = new THREE.Color(0x54463a);
-    const leaf = turn(0x4f8a3a, 0xc9952b);
-    m.stick([0, 0, 0], [0, 2.6, 0], 0.34, 0.24, wood, wood, 6);
-    grow(m, [0, 2.4, 0], up, 1.5, 0.22, 3, {
-      kids: 3,
-      spread: 0.5,
-      shrink: 0.82,
-      lift: 0.28,
-      wood,
-      tip: meadow ? (p, size) => m.clump([p[0], p[1] + 0.2, p[2]], 0.75 + size * 0.5, 0.62, leaf) : undefined,
-    });
-    return m.build();
-  };
-
-  /** Birch: a slim white trunk banded with dark marks, and fine branches sweeping upward. */
-  const birch = () => {
-    const m = mesher();
-    const white = new THREE.Color(0xe6e2d8);
-    const mark = new THREE.Color(0x2f2a26);
-    const twig = new THREE.Color(0x5a4a40);
-    const leaf = turn(0x86b84a, 0xe2b93a);
-    const h = 6.4;
-    const bands = 9;
-    for (let k = 0; k < bands; k++) {
-      const y0 = (k / bands) * h;
-      const y1 = ((k + 1) / bands) * h;
-      const r0 = 0.15 * (1 - k / bands) + 0.03;
-      const r1 = 0.15 * (1 - (k + 1) / bands) + 0.03;
-      // Mostly white, with a short dark scar at the foot of some sections.
-      const scar = y0 + (y1 - y0) * 0.16;
-      m.stick([0, y0, 0], [0, scar, 0], r0, r0, rnd() < 0.6 ? mark : white, white, 5);
-      m.stick([0, scar, 0], [0, y1, 0], r0, r1, white, white, 5);
-    }
-    for (let k = 0; k < 7; k++) {
-      const y = 2.2 + (k / 6) * 3.8;
-      const a = k * 2.4 + rnd();
-      const dir = new THREE.Vector3(Math.cos(a) * 0.62, 0.78, Math.sin(a) * 0.62).normalize();
-      grow(m, [0, y, 0], dir, 1.25 - k * 0.1, 0.045, 1, {
-        kids: 2,
-        spread: 0.45,
-        shrink: 0.7,
-        lift: 0.1,
-        wood: twig,
-        tip: meadow ? (p) => m.clump(p, 0.5 + rnd() * 0.2, 0.8, leaf) : undefined,
-      });
-    }
-    return m.build();
-  };
-
-  /**
-   * Tamarack: a larch. In leaf it is a slim, airy cone of soft light green.
-   * In winter it has dropped its needles and is just a pole with whorls of
-   * short bare branches.
-   */
-  const tamarack = () => {
-    if (meadow) return conifer({ tiers: 8, base: 1.15, top: 0.2, height: 7.4, bare: 1.4, droop: 0.18, green: autumn ? 0xd9a83a : 0x9cc65a, overlap: 1.15, boughs: 8, trunk: 0.15 });
-    const m = mesher();
-    const wood = new THREE.Color(0x6a5644);
-    const h = 7.4;
-    m.stick([0, 0, 0], [0, h, 0], 0.15, 0.02, wood, wood, 5);
-    const whorls = 10;
-    for (let k = 0; k < whorls; k++) {
-      const f = k / (whorls - 1);
-      const y = 1.5 + f * (h - 2.0);
-      const len = 1.5 * (1 - f) + 0.25;
-      const count = 4;
-      for (let b = 0; b < count; b++) {
-        const a = (b / count) * Math.PI * 2 + k * 0.7 + rnd() * 0.5;
-        // Lower branches sag; upper ones reach up.
-        const dir = new THREE.Vector3(Math.cos(a), -0.12 + f * 0.45, Math.sin(a)).normalize();
-        grow(m, [0, y, 0], dir, len * (0.8 + rnd() * 0.4), 0.035, 1, { kids: 1, spread: 0.6, shrink: 0.45, lift: 0.05, wood });
-      }
-    }
-    return m.build();
-  };
-
-  /** Maple: a short thick trunk and a wide, rounded crown. */
-  const maple = () => {
-    const m = mesher();
-    const wood = new THREE.Color(0x4d3d31);
-    const leaf = turn(0x3f7a34, 0xc2441f);
-    m.stick([0, 0, 0], [0, 1.9, 0], 0.36, 0.27, wood, wood, 6);
-    grow(m, [0, 1.7, 0], up, 1.3, 0.24, 2, {
-      kids: 4,
-      spread: 0.85,
-      shrink: 0.85,
-      lift: 0.22,
-      wood,
-      tip: meadow ? (p, size) => m.clump([p[0], p[1] + 0.25, p[2]], 1.0 + size * 0.45, 0.8, leaf) : undefined,
-    });
-    if (meadow) m.clump([0, 4.6, 0], 1.7, 0.75, leaf);
-    return m.build();
-  };
-
-  /** Aspen: a tall, thin, pale trunk with a small crown right at the top. */
-  const aspen = () => {
-    const m = mesher();
-    const pale = new THREE.Color(0xc9cdb8);
-    const twig = new THREE.Color(0x6a6658);
-    const leaf = turn(0x9ac44e, 0xe8c33c);
-    const h = 7.2;
-    m.stick([0, 0, 0], [0, h, 0], 0.14, 0.04, pale, pale, 5);
-    for (let k = 0; k < 6; k++) {
-      const y = 4.3 + (k / 5) * 2.6;
-      const a = k * 2.2 + rnd();
-      const dir = new THREE.Vector3(Math.cos(a) * 0.55, 0.83, Math.sin(a) * 0.55).normalize();
-      grow(m, [0, y, 0], dir, 0.95 - k * 0.08, 0.04, 1, {
-        kids: 2,
-        spread: 0.5,
-        shrink: 0.65,
-        lift: 0.1,
-        wood: twig,
-        tip: meadow ? (p) => m.clump(p, 0.48 + rnd() * 0.18, 0.9, leaf) : undefined,
-      });
-    }
-    return m.build();
-  };
-
-  /** Cedar: a dense, narrow column of foliage from the ground up. */
-  const cedar = () => conifer({ tiers: 9, base: 0.95, top: 0.22, height: 6.4, bare: 0.15, droop: 0.12, green: frosted ? 0x2c5c3c : 0x3d7a3a, overlap: 2.3, boughs: 9, snow: 0.7 });
-
-  /** A dead tree: a grey, broken trunk with a few stubs of branch left. */
-  const snag = () => {
-    const m = mesher();
-    const grey = new THREE.Color(0x77726a);
-    m.stick([0, 0, 0], [0.15, 4.6, 0.1], 0.26, 0.13, grey, grey, 6);
-    for (let k = 0; k < 5; k++) {
-      const a = k * 1.9 + rnd();
-      const y = 1.6 + k * 0.6;
-      const dir = new THREE.Vector3(Math.cos(a), 0.25 + rnd() * 0.4, Math.sin(a)).normalize();
-      grow(m, [0.05 * k * 0.6, y, 0.03 * k], dir, 0.7 + rnd() * 0.7, 0.07, k % 2, { kids: 1, spread: 0.6, shrink: 0.6, lift: 0, wood: grey });
-    }
-    return m.build();
-  };
-
-  // ----- Undergrowth -----
-
-  /** A bush: a few lumps of leaf in spring; in winter, a mound of snow with twigs poking out. */
-  const bush = (berries: boolean) => {
-    const m = mesher();
-    const twig = new THREE.Color(0x5a4636);
-    const leaf = turn(berries ? 0x4d7f33 : 0x5b8f3a, berries ? 0x9a5a26 : 0xb07a2c);
-    const body = frosted && !meadow ? frost.clone().multiplyScalar(0.97) : leaf;
-    for (let k = 0; k < 3; k++) {
-      const a = k * 2.1 + rnd();
-      const off = k === 0 ? 0 : 0.45;
-      m.clump([Math.cos(a) * off, 0.38 + (k === 0 ? 0.12 : 0), Math.sin(a) * off], 0.5 + rnd() * 0.2, 0.7, body);
-    }
-    for (let k = 0; k < 5; k++) {
-      const a = k * 1.3 + rnd();
-      const tip: V3 = [Math.cos(a) * 0.55, 0.85 + rnd() * 0.35, Math.sin(a) * 0.55];
-      m.stick([Math.cos(a) * 0.15, 0.2, Math.sin(a) * 0.15], tip, 0.025, 0.01, twig, twig, 3);
-      // Winter berries, the one spot of colour in the snow.
-      if (berries) m.clump(tip, 0.075, 1, new THREE.Color(0xc62828));
-    }
-    return m.build();
-  };
-
-  /** A tree stump, snow-capped in winter. */
-  const stump = () => {
-    const m = mesher();
-    const wood = new THREE.Color(0x5a4636);
-    const cut = frosted && !meadow ? frost : new THREE.Color(0xc9a878);
-    m.stick([0, 0, 0], [0, 0.55, 0], 0.36, 0.3, wood, wood, 7);
-    m.stick([0, 0.55, 0], [0, 0.66, 0], 0.3, 0.26, cut, cut, 7);
-    m.stick([0, 0.66, 0], [0, 0.67, 0], 0.26, 0.001, cut, cut, 7);
-    return m.build();
-  };
-
-  /** A fallen trunk lying in the undergrowth. */
-  const deadfall = () => {
-    const m = mesher();
-    const wood = new THREE.Color(0x4f3d2f);
-    const top = frosted && !meadow ? wood.clone().lerp(frost, 0.7) : new THREE.Color(0x5f7a3a);
-    m.stick([-2.2, 0.22, 0], [2.2, 0.3, 0.3], 0.26, 0.17, wood, top, 6);
-    m.stick([0.6, 0.3, 0.05], [1.0, 1.0, -0.5], 0.06, 0.02, wood, wood, 3);
-    m.stick([-0.9, 0.28, 0], [-1.2, 0.85, 0.5], 0.06, 0.02, wood, wood, 3);
-    return m.build();
-  };
-
-  const species: TreeSpecies[] = [
-    { name: 'spruce', geo: conifer({ tiers: 6, base: 1.75, top: 0.32, height: 6.2, bare: 0.5, droop: 0.34, green: frosted ? 0x1f4a38 : 0x2f6a3d }), share: 0.2 },
-    // Douglas fir: the giant of the forest. Narrow for its height, dark, boughs hanging long.
-    { name: 'douglas fir', geo: conifer({ tiers: 9, base: 1.55, top: 0.18, height: 10.2, bare: 1.3, droop: 0.5, green: frosted ? 0x183f33 : 0x245a38, overlap: 1.95, trunk: 0.3, snow: 0.8 }), share: 0.2 },
-    // White pine: long clear trunk, then open whorls held level with the trunk showing between them.
-    { name: 'white pine', geo: conifer({ tiers: 5, base: 2.0, top: 0.75, height: 8.4, bare: 3.0, droop: -0.06, green: frosted ? 0x2a5a4c : 0x3a7450, overlap: 0.85, boughs: 8, trunk: 0.24, snow: 0.9 }), share: 0.18 },
-    { name: 'young fir', geo: conifer({ tiers: 4, base: 1.2, top: 0.3, height: 3.4, bare: 0.3, droop: 0.3, green: frosted ? 0x2a5a40 : 0x3f7d45 }), share: 0.12 },
-    { name: 'tamarack', geo: tamarack(), share: 0.12 },
-    { name: 'elm', geo: elm(), share: 0.08 },
-    { name: 'birch', geo: birch(), share: 0.1 },
-    { name: 'cedar', geo: cedar(), share: 0.1 },
-    { name: 'maple', geo: maple(), share: 0.05 },
-    { name: 'aspen', geo: aspen(), share: 0.06 },
-    { name: 'snag', geo: snag(), share: 0.03 },
-    // Undergrowth: shares are of the undergrowth, not of the trees.
-    { name: 'bush', geo: bush(false), share: 0.5, low: true },
-    { name: 'berry bush', geo: bush(true), share: 0.22, low: true },
-    { name: 'stump', geo: stump(), share: 0.16, low: true },
-    { name: 'deadfall', geo: deadfall(), share: 0.12, low: true },
-  ];
-  // Eleven kinds of tree now: scale the first seven down so the shares still add up to one.
-  for (const sp of species.slice(0, 7)) sp.share *= 0.76;
-  if (meadow) {
-    // Down in the valley in spring the broadleaf trees take over.
-    const shares: Record<string, number> = {
-      spruce: 0.09,
-      'douglas fir': 0.09,
-      'white pine': 0.1,
-      'young fir': 0.06,
-      tamarack: 0.1,
-      elm: 0.13,
-      birch: 0.12,
-      cedar: 0.07,
-      maple: 0.12,
-      aspen: 0.1,
-      snag: 0.02,
-    };
-    for (const sp of species) if (!sp.low) sp.share = shares[sp.name];
-  }
-  return species;
+  return [{ name: 'pine', near: mergeGeometries(parts)!.toNonIndexed(), share: 1 }];
 }

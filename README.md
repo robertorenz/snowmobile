@@ -36,7 +36,7 @@ The game picks a graphics level from the computer's hardware the first time it r
 |---|---|---|
 | High | A dedicated graphics card | Everything |
 | Medium | Laptops and built-in graphics | Smaller shadows, native resolution at most, 60% of the trees, less undergrowth and snowfall |
-| Low | No graphics card (software rendering) | No shadows or edge smoothing, three-quarter resolution, simple cone trees at a third of the number, no undergrowth, no clouds, birds, balloons, airliner, ski lift or cabins, flat ground colours, no rear-view mirror |
+| Low | No graphics card (software rendering) | No shadows or edge smoothing, three-quarter resolution, simple cone trees at a third of the number, no undergrowth, no clouds, birds, balloons, airliner, ski lift, cabins or start-line banners, flat ground and rock colours, no reflections, no rear-view mirror |
 
 The course is the same at every level: same shape, surfaces, jumps and obstacles. Only the scenery around it changes. Fewer trees does mean fewer to hit.
 
@@ -112,6 +112,8 @@ The menu's **Mode** switch chooses what the Race button starts.
 
 Commentary, spoken commentary and slow motion each have a switch in Settings.
 
+![The podium after a race](docs/screenshots/podium.jpg)
+
 ## Track editor
 
 The **Editor** button on the menu opens a map to lay out your own course.
@@ -136,6 +138,8 @@ Pick one from the menu before racing (**Snowmobile → Change**). Each has its o
 | Lynx | Short and light; quickest off the line and sharpest steering, lowest top speed |
 | Mammoth | Heavy, on wide skis; the most grip, and far less slowed by deep snow, rock and grass |
 | Drifter | Quick and eager with very little grip, so it slides through every bend |
+
+Each model has its own bodywork, seat, bumper, windscreen and rear end, with its name and the rider's number on the side. Underneath they share working parts: a track running over its wheels, trailing arms, coil-over shocks and skis that follow the snow. The rider leans, stands and turns, with hands on the bars and feet on the boards. The paint reflects the sky of whichever track you are on.
 
 AI riders turn up on a mix of models but all drive to the same numbers, so the difficulty settings mean the same thing whatever they ride. Online, everyone sees each player's chosen model.
 
@@ -170,6 +174,8 @@ Difficulty (Easy, Medium, Hard) changes how fast the AI riders are, how close to
 
 The ground beside each course is broken by rock ridges and clusters of outcrops (snow-capped in winter), and most tracks have a waterfall or two. Outcrops and waterfalls close to the course are solid. The circuits also climb and drop far more than their layouts suggest: Frostbite Ridge rises about 110 m and Switchback Pass about 190 m, with single hills of up to 25 m on top of that. Slopes pull hard: a steep climb can drag a sled down to 60 km/h, and the descents push it past its normal top speed.
 
+The mountains, cliffs and boulders are all drawn from the same stone, with snow lying on whatever faces up (moss and turf on the meadows). The road is groomed corduroy, open snow is rippled by the wind and glitters in the sun up close, and lake ice and rivers reflect the sky.
+
 ### Surfaces
 
 The snow road is broken up by patches of other ground, roughly one every 240 m on every track. Some cover the full width; others cover one half, leaving a clean line round them.
@@ -183,7 +189,7 @@ The snow road is broken up by patches of other ground, roughly one every 240 m o
 
 AI riders slow for bends on ice and move to the clear half of the road when a slow patch covers only one side.
 
-![A half-width patch of shale on Pine Meadow](docs/screenshots/surfaces.jpg)
+![A sheet of ice on Pine Meadow, with shale further up the road](docs/screenshots/surfaces.jpg)
 
 ### Life around the course
 
@@ -195,8 +201,8 @@ Most of this is there to look at; the deer and the avalanche are the exceptions.
 | The crowd at the start | A chairlift over the road |
 
 - **Deer:** a few wander across the road on every track. Hit one and you're knocked back; it bolts.
-- **Crowd and cabins:** spectators line the start, waving, cheering, clapping and jumping, some with flags; you hear them as you pass. Log cabins with lit windows sit in the hills.
-- **Ski lift:** a chairlift crosses the valley over the road on every track.
+- **Crowd and cabins:** spectators line the start, waving, cheering, clapping and jumping, some with flags, behind sponsor boards and feather banners; you hear them as you pass. Log cabins with lit windows and smoking chimneys sit in the hills.
+- **Ski lift:** a chairlift crosses the valley over the road on every track, with skiers on most of the chairs.
 - **Dusk:** Frostbite Ridge, Highway Hop and Switchback Pass start at golden hour and end in the dark, with stars out and your headlight on.
 - **Weather:** every few minutes the fog closes in and the snow thickens, then it clears again.
 - **Avalanche:** on Glacier Run, Whiteout Summit and Widowmaker, an avalanche breaks loose behind the leaders partway down and chases the field at about 145 km/h. Anyone it catches is buried and restarts from a standstill.
@@ -208,6 +214,8 @@ Most of this is there to look at; the deer and the avalanche are the exceptions.
 ### Trees
 
 The forest is a mix of eleven kinds of tree, each with its own shape: spruce, Douglas fir (the tallest), white pine (a long bare trunk under level whorls), young fir, cedar (a narrow column), tamarack, elm, birch, maple, aspen, and the odd dead snag. The trees that shed (tamarack, elm, birch, maple, aspen) stand bare with snow on their limbs on the winter tracks and are in leaf on the two meadow tracks.
+
+Close up, every bough is modelled, carries its own snow and sways in the wind; further off a tree swaps to a simpler version of itself, so the forest can stay dense.
 
 Under them is undergrowth, thickest along the edge of the course: bushes (some with red berries), stumps and fallen trunks. You can ride through all of it; only the trees themselves are solid.
 
@@ -336,8 +344,15 @@ The host can run a cup for the room (choose Cup in the Mode switch): four races 
 | `src/track.ts` | Turns control points into an evenly sampled centerline with curvature and slope. |
 | `src/terrain.ts` | Heightmap terrain shaped around the track; snow shader with edge lines and start/finish chequers. |
 | `src/world.ts` | Scene for one track: trees, rocks, marker poles, gates, sky, snowfall, lighting. |
-| `src/ambient.ts` | Scenery with a life of its own: the train, clouds, birds, balloons and airliner. |
-| `src/sleds.ts` | The snowmobile models: proportions and handling numbers. Add a model here. |
+| `src/forest.ts` | The tree and undergrowth species, and the forest that swaps detailed trees for simple ones with distance. |
+| `src/rocks.ts` | Boulders, and the stone, snow-cap and water shaders shared with the ground. |
+| `src/backdrop.ts` | The sky with its clouds, and the mountain range around each track. |
+| `src/props.ts` | Man-made things and the deer: gates, cabins, ski lift, vehicles, plough, logs, barriers, pickups. |
+| `src/kit.ts` | Builds detailed models out of many parts welded into one mesh. |
+| `src/textures.ts` | Textures generated at start-up: surface detail, ripples and foliage. |
+| `src/ambient.ts` | Scenery with a life of its own: the train, ski lift, cabins, crowd, birds, balloons and airliner. |
+| `src/sleds.ts` | The snowmobile models: proportions, body type and handling numbers. Add a model here. |
+| `src/sledBodies.ts` | The shape of each body type: hull sections and fittings. |
 | `src/sled.ts`, `src/sledModel.ts` | Snowmobile physics (arcade handling, jumps, collisions, ice) and the model, including its working suspension: the body rides on springs and each ski follows the snow under it. |
 | `src/ai.ts` | AI rider: racing line, corner speed, traffic avoidance, boost, recovery. |
 | `src/race.ts` | Grid, countdown, laps, positions, finish and results. |

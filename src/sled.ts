@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { buildSledModel, poseSledModel, SledModel } from './sledModel';
+import { buildSledModel, poseSledModel, raceNumber, setSledSurroundings, SledModel } from './sledModel';
 import type { World } from './world';
 import { clamp, lerp, wrapAngle } from './util';
 import { GATE_HEIGHT, SNOW, ICE, SHALE, ROCK, GRASS } from './track';
@@ -210,7 +210,7 @@ export class Sled {
     ownStats = isPlayer,
   ) {
     this.drive = ownStats ? spec : DEFAULT_SLED;
-    this.model = buildSledModel(color, isPlayer ? 0xf3f8fc : 0x20303f, spec.shape);
+    this.model = buildSledModel(color, isPlayer ? 0xf3f8fc : 0x20303f, spec.shape, spec.name, raceNumber(name));
   }
 
   get speed() {
@@ -221,7 +221,10 @@ export class Sled {
   spawn(world: World, s: number, lateral: number) {
     const { track, terrain } = world;
     this.worldRef = world;
-    if (!this.model.group.parent) world.scene.add(this.model.group);
+    if (!this.model.group.parent) {
+      world.scene.add(this.model.group);
+      setSledSurroundings(this.model, world.env);
+    }
     const steps = Math.round(s / track.ds);
     this.idx = track.wrap(steps);
     this.progressBase = steps * track.ds;

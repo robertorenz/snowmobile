@@ -1,22 +1,18 @@
-/** How a snowmobile is proportioned. All values are multipliers on the standard sled unless noted. */
+/** The five bodies. Each has its own hull, lights, screen and fittings, set out in sledBodies.ts. */
+export type HullKind = 'trail' | 'race' | 'cross' | 'utility' | 'street';
+
+/** How a snowmobile is built. Sizes are multipliers on the standard sled unless noted. */
 export interface SledShape {
+  hull: HullKind;
   length: number;
   width: number;
   /** Height of the hull and hood. */
   height: number;
-  /** Extra reach of the nose, in metres, and how far it droops (0 blunt and high, 1 low and pointed). */
-  nose: number;
-  droop: number;
   /** Half the distance between the skis, in metres. */
   stance: number;
   /** Ski width. */
   ski: number;
-  windshield: number;
-  /** A cargo box behind the seat. */
-  cargo: boolean;
-  /** A tail fin. */
-  fin: boolean;
-  /** Colour of the hood stripe. */
+  /** Colour of the hood stripe and graphics. */
   stripe: number;
 }
 
@@ -37,19 +33,7 @@ export interface SledSpec {
   shape: SledShape;
 }
 
-const STANDARD: SledShape = {
-  length: 1,
-  width: 1,
-  height: 1,
-  nose: 0,
-  droop: 0.5,
-  stance: 0.6,
-  ski: 1,
-  windshield: 1,
-  cargo: false,
-  fin: false,
-  stripe: 0xf3f8fc,
-};
+const STANDARD: SledShape = { hull: 'trail', length: 1, width: 1, height: 1, stance: 0.6, ski: 1, stripe: 0xf3f8fc };
 
 export const SLEDS: SledSpec[] = [
   {
@@ -74,7 +58,7 @@ export const SLEDS: SledSpec[] = [
     grip: 0.85,
     offroad: 0.5,
     rough: 1.15,
-    shape: { ...STANDARD, length: 1.18, width: 0.88, height: 0.82, nose: 0.35, droop: 1, stance: 0.52, ski: 0.85, windshield: 0.6, fin: true, stripe: 0x14181d },
+    shape: { hull: 'race', length: 1.18, width: 0.88, height: 0.82, stance: 0.52, ski: 0.85, stripe: 0x14181d },
   },
   {
     id: 'lynx',
@@ -86,7 +70,7 @@ export const SLEDS: SledSpec[] = [
     grip: 1.15,
     offroad: 0.6,
     rough: 1,
-    shape: { ...STANDARD, length: 0.84, width: 0.94, height: 0.95, nose: -0.12, droop: 0.4, stance: 0.56, windshield: 1.15, stripe: 0xf6a821 },
+    shape: { hull: 'cross', length: 0.84, width: 0.94, height: 0.95, stance: 0.56, ski: 1, stripe: 0xf6a821 },
   },
   {
     id: 'mammoth',
@@ -98,7 +82,7 @@ export const SLEDS: SledSpec[] = [
     grip: 1.5,
     offroad: 0.8,
     rough: 0.4,
-    shape: { ...STANDARD, length: 1.1, width: 1.22, height: 1.18, nose: -0.05, droop: 0, stance: 0.72, ski: 1.5, windshield: 1.25, cargo: true, stripe: 0x2b3440 },
+    shape: { hull: 'utility', length: 1.1, width: 1.22, height: 1.18, stance: 0.72, ski: 1.5, stripe: 0x2b3440 },
   },
   {
     id: 'drifter',
@@ -110,7 +94,7 @@ export const SLEDS: SledSpec[] = [
     grip: 0.55,
     offroad: 0.55,
     rough: 1,
-    shape: { ...STANDARD, length: 0.96, width: 1.08, height: 0.86, nose: 0.1, droop: 0.8, stance: 0.7, ski: 0.9, windshield: 0.75, fin: true, stripe: 0xe5484d },
+    shape: { hull: 'street', length: 0.96, width: 1.08, height: 0.86, stance: 0.7, ski: 0.9, stripe: 0xe5484d },
   },
 ];
 

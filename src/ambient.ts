@@ -2,11 +2,14 @@ import * as THREE from 'three';
 import type { World } from './world';
 import { softDot } from './world';
 import { mulberry32 } from './util';
+import { kitMaterial } from './kit';
+import { cabinGeometry, chairGeometry, deerParts, towerGeometry } from './props';
+import { makeRockGeometry } from './rocks';
 
 /**
- * Life around the course that has nothing to do with the race: clouds
- * drifting over, birds circling, hot-air balloons, an airliner crossing now
- * and then, and a steam train working along the mountainside.
+ * Life around the course that has nothing to do with the race: birds
+ * circling, hot-air balloons, an airliner crossing now and then, lived-in
+ * cabins, and a steam train working along the mountainside.
  */
 export class Ambient {
   /** Deer on or near the road: where they are, and a way to scare them off. */
@@ -41,7 +44,13 @@ export class Ambient {
     // In a blizzard none of the sky can be seen; the train still runs.
     const clear = extras && theme.fogFar > 500;
     if (clear) {
-      this.buildClouds();
+      // The sky draws the clouds now. Take the numbers they used to use all the same,
+      // or every cabin, lift and deer on every course would move and old times wouldn't compare.
+      for (let c = 0; c < 18; c++) {
+        for (let k = 0; k < 4; k++) this.rnd();
+        const puffs = 5 + Math.floor(this.rnd() * 4);
+        for (let k = 0; k < 1 + puffs * 4; k++) this.rnd();
+      }
       this.buildPlane();
       if (!theme.night) {
         this.buildBirds();
@@ -68,9 +77,8 @@ export class Ambient {
   private buildDeer() {
     const { track, scene } = this.world;
     const rnd = this.rnd;
-    const hide = new THREE.MeshStandardMaterial({ color: 0x8a5a36, roughness: 0.9 });
-    const pale = new THREE.MeshStandardMaterial({ color: 0xd9c7a8, roughness: 0.9 });
-    const dark = new THREE.MeshStandardMaterial({ color: 0x3a2a1c, roughness: 0.9 });
+    const mat = kitMaterial();
+    const shape = deerParts();
     let placed = 0;
     let tries = 0;
     while (placed < 3 && tries++ < 200) {
@@ -79,29 +87,17 @@ export class Ambient {
       if (this.world.terrain.iceAt(track.px[i], track.pz[i]) > 0) continue;
       placed++;
       const deer = new THREE.Group();
-      const part = (w: number, h: number, l: number, mat: THREE.Material, x: number, y: number, z: number) => {
-        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), mat);
-        m.position.set(x, y, z);
-        m.castShadow = true;
-        deer.add(m);
-        return m;
-      };
       // Built facing +Z.
-      part(0.5, 0.6, 1.4, hide, 0, 1.15, 0);
-      part(0.3, 0.7, 0.3, hide, 0, 1.6, 0.75).rotation.x = 0.5;
-      part(0.28, 0.3, 0.5, hide, 0, 1.98, 1.02);
-      part(0.3, 0.25, 0.12, pale, 0, 1.2, -0.72);
-      const legs = [
-        part(0.13, 0.9, 0.13, dark, 0.17, 0.45, 0.5),
-        part(0.13, 0.9, 0.13, dark, -0.17, 0.45, 0.5),
-        part(0.13, 0.9, 0.13, dark, 0.17, 0.45, -0.5),
-        part(0.13, 0.9, 0.13, dark, -0.17, 0.45, -0.5),
-      ];
-      for (const l of legs) l.geometry.translate(0, -0.45, 0), (l.position.y = 0.9);
-      for (const side of [1, -1]) {
-        part(0.05, 0.5, 0.05, pale, side * 0.14, 2.35, 0.95).rotation.z = -side * 0.5;
-        part(0.05, 0.3, 0.05, pale, side * 0.3, 2.55, 0.95).rotation.z = side * 0.3;
-      }
+      const body = new THREE.Mesh(shape.body, mat);
+      body.castShadow = true;
+      deer.add(body);
+      const legs = [[0.13, 0.42], [-0.13, 0.42], [0.13, -0.52], [-0.13, -0.52]].map(([x, z]) => {
+        const leg = new THREE.Mesh(z > 0 ? shape.foreleg : shape.hindleg, mat);
+        leg.position.set(x, 0.95, z);
+        leg.castShadow = true;
+        deer.add(leg);
+        return leg;
+      });
       scene.add(deer);
 
       const reach = track.hw[i] + 14;
@@ -207,9 +203,9 @@ export class Ambient {
 
     const cloth = () => new THREE.MeshStandardMaterial({ roughness: 0.85 });
     // Each part is modelled about the point it turns on, so arms swing from the shoulder.
-    const legGeo = new THREE.BoxGeometry(0.15, 0.78, 0.17).translate(0, 0.39, 0);
-    const coatGeo = new THREE.CylinderGeometry(0.19, 0.25, 0.66, 8).scale(1, 1, 0.7).translate(0, 1.1, 0);
-    const armGeo = new THREE.BoxGeometry(0.11, 0.56, 0.11).translate(0, -0.26, 0);
+    const legGeo = new THREE.LatheGeometry([[0.001, 0], [0.085, 0], [0.09, 0.09], [0.066, 0.16], [0.072, 0.42], [0.09, 0.8], [0.001, 0.8]].map(([r, y]) => new THREE.Vector2(r, y)), 8);
+    const coatGeo = new THREE.LatheGeometry([[0.001, 0.7], [0.235, 0.72], [0.215, 0.95], [0.225, 1.2], [0.215, 1.34], [0.14, 1.44], [0.001, 1.46]].map(([r, y]) => new THREE.Vector2(r, y)), 12).scale(1, 1, 0.72);
+    const armGeo = new THREE.CapsuleGeometry(0.062, 0.44, 3, 8).translate(0, -0.24, 0);
     const headGeo = new THREE.SphereGeometry(0.135, 10, 8).translate(0, 1.6, 0);
     const hatGeo = new THREE.SphereGeometry(0.145, 10, 6, 0, Math.PI * 2, 0, Math.PI * 0.55).translate(0, 1.63, 0);
     const bobbleGeo = new THREE.SphereGeometry(0.05, 6, 5).translate(0, 1.8, 0);
@@ -335,8 +331,8 @@ export class Ambient {
       at = i;
     }
     if (at < 0) return;
-    const steel = new THREE.MeshStandardMaterial({ color: 0x55616e, roughness: 0.5, metalness: 0.6 });
-    const seatMat = new THREE.MeshStandardMaterial({ color: 0xd8343a, roughness: 0.6 });
+    const mat = this.world.reflective(kitMaterial(), 0.6);
+    const towerGeo = towerGeometry();
     const reach = track.hw[at] + 115;
     const offsets = [-reach, -reach * 0.55, -(track.hw[at] + 9), track.hw[at] + 9, reach * 0.55, reach];
     // Tower tops, in order across the valley.
@@ -344,13 +340,11 @@ export class Ambient {
       const x = track.px[at] + track.lx[at] * o;
       const z = track.pz[at] + track.lz[at] * o;
       const ground = terrain.height(x, z);
-      const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 13, 8), steel);
-      tower.position.set(x, ground + 6.5, z);
+      const tower = new THREE.Mesh(towerGeo, mat);
+      tower.position.set(x, ground, z);
+      tower.rotation.y = track.yawAt(at);
       tower.castShadow = true;
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 4.4), steel);
-      arm.position.set(x, ground + 13, z);
-      arm.rotation.y = track.yawAt(at);
-      scene.add(tower, arm);
+      scene.add(tower);
       colliders.add({ x, z, r: 0.9 });
       return new THREE.Vector3(x, ground + 13, z);
     });
@@ -368,26 +362,13 @@ export class Ambient {
       const pts = tops.map((p) => new THREE.Vector3(p.x + tx * side, p.y, p.z + tz * side));
       scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x1b2026 })));
     }
-    const chairs: { node: THREE.Group; d: number; side: number }[] = [];
+    const chairs: { node: THREE.Object3D; d: number; side: number }[] = [];
     const count = 10;
     for (let c = 0; c < count; c++) {
-      const node = new THREE.Group();
-      const hanger = new THREE.Mesh(new THREE.BoxGeometry(0.07, 2.4, 0.07), steel);
-      hanger.position.y = -1.2;
-      const seat = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.1, 1.7), seatMat);
-      seat.position.y = -2.4;
-      const back = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.6, 1.7), seatMat);
-      back.position.set(-0.24, -2.1, 0);
-      node.add(hanger, seat, back);
       // Most chairs carry a skier or two.
-      for (const s of [-0.4, 0.4]) {
-        if (rnd() < 0.3) continue;
-        const coat = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.4, 3, 6), new THREE.MeshStandardMaterial({ color: [0x1e6fb0, 0xf6a821, 0x2e9e5b, 0xf3f6f8][Math.floor(rnd() * 4)], roughness: 0.8 }));
-        coat.position.set(0.02, -1.95, s);
-        const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 6), new THREE.MeshStandardMaterial({ color: 0xe0ac82 }));
-        head.position.set(0.02, -1.5, s);
-        node.add(coat, head);
-      }
+      const riders = [0, 1].map(() => (rnd() < 0.3 ? null : [0x1e6fb0, 0xf6a821, 0x2e9e5b, 0xf3f6f8][Math.floor(rnd() * 4)]));
+      const node = new THREE.Mesh(chairGeometry(riders), mat);
+      node.castShadow = true;
       node.rotation.y = track.yawAt(at);
       scene.add(node);
       const side = c % 2 ? 1 : -1;
@@ -413,17 +394,9 @@ export class Ambient {
   private buildCabins() {
     const { terrain, scene, theme, colliders } = this.world;
     const rnd = this.rnd;
-    const logs = new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughness: 0.9 });
-    const roofMat = new THREE.MeshStandardMaterial({ color: theme.meadow ? 0x5b3a2a : 0xeef3f7, roughness: 0.9 });
-    const glow = new THREE.MeshStandardMaterial({ color: 0xffe9b0, emissive: 0xffb84a, emissiveIntensity: theme.night ? 2.4 : 0.9 });
-    const stone = new THREE.MeshStandardMaterial({ color: 0x5d6068, roughness: 1 });
-    // A roof is a prism: a triangle pushed along the cabin's length.
-    const gable = new THREE.Shape();
-    gable.moveTo(-3.3, 0);
-    gable.lineTo(0, 2.1);
-    gable.lineTo(3.3, 0);
-    gable.closePath();
-    const roofGeo = new THREE.ExtrudeGeometry(gable, { depth: 6.6, bevelEnabled: false }).translate(0, 0, -3.3);
+    const mat = kitMaterial();
+    const looks = [1, 2].map((k) => cabinGeometry(!!theme.meadow, theme.night, k));
+    const smokeMat = new THREE.PointsMaterial({ color: theme.night ? 0x6d7a88 : 0xe8edf2, size: 2.4, map: softDot(), transparent: true, opacity: 0.3, depthWrite: false });
     let placed = 0;
     let tries = 0;
     while (placed < 5 && tries++ < 400) {
@@ -434,80 +407,29 @@ export class Ambient {
       const n = terrain.normal(x, z, new THREE.Vector3());
       if (n.y < 0.93) continue;
       placed++;
-      const cabin = new THREE.Group();
-      const add = (geo: THREE.BufferGeometry, mat: THREE.Material, px: number, py: number, pz: number) => {
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.position.set(px, py, pz);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        cabin.add(mesh);
-      };
-      add(new THREE.BoxGeometry(5.6, 2.8, 6), logs, 0, 1.4, 0);
-      add(roofGeo, roofMat, 0, 2.8, 0);
-      add(new THREE.BoxGeometry(1.1, 1.9, 0.12), new THREE.MeshStandardMaterial({ color: 0x3a2618, roughness: 0.9 }), 0, 0.95, 3.02);
-      for (const side of [1, -1]) {
-        add(new THREE.BoxGeometry(0.9, 0.8, 0.1), glow, side * 1.7, 1.6, 3.03);
-        add(new THREE.BoxGeometry(0.1, 0.8, 1.1), glow, side * 2.83, 1.6, 0);
-      }
-      add(new THREE.BoxGeometry(0.8, 1.9, 0.8), stone, 1.6, 4.1, -1.4);
+      const cabin = new THREE.Mesh(looks[placed % 2], mat);
+      cabin.castShadow = cabin.receiveShadow = true;
       cabin.position.set(x, terrain.height(x, z) - 0.25, z);
       cabin.rotation.y = rnd() * Math.PI * 2;
       scene.add(cabin);
       colliders.add({ x, z, r: 4.2 });
-    }
-  }
-
-  // ---------- Clouds ----------
-
-  private buildClouds() {
-    const { theme } = this.world;
-    const rnd = this.rnd;
-    const count = 18;
-    const puffs: { cloud: number; off: THREE.Vector3; scale: THREE.Vector3 }[] = [];
-    const clouds: { x: number; y: number; z: number; speed: number }[] = [];
-    const spanX = this.rx + 900;
-    for (let c = 0; c < count; c++) {
-      clouds.push({
-        x: this.cx + (rnd() * 2 - 1) * spanX,
-        y: this.top + 190 + rnd() * 200,
-        z: this.cz + (rnd() * 2 - 1) * (this.rz + 700),
-        speed: 3 + rnd() * 4,
+      // Someone's home: smoke drifting off the chimney.
+      const puffs = 12;
+      const geo = new THREE.BufferGeometry();
+      const at = new THREE.BufferAttribute(new Float32Array(puffs * 3), 3);
+      geo.setAttribute('position', at);
+      const smoke = new THREE.Points(geo, smokeMat);
+      smoke.frustumCulled = false;
+      cabin.add(smoke);
+      const offset = placed * 3.7;
+      this.updaters.push((_dt, t) => {
+        for (let k = 0; k < puffs; k++) {
+          const u = (t * 0.09 + offset + k / puffs) % 1;
+          at.setXYZ(k, 1.55 + Math.sin(u * 5 + offset) * 0.5 * u + u * 1.6, 6.1 + u * 6.5, -1.5 + Math.cos(u * 4) * 0.4 * u);
+        }
+        at.needsUpdate = true;
       });
-      const n = 5 + Math.floor(rnd() * 4);
-      const size = 22 + rnd() * 26;
-      for (let k = 0; k < n; k++) {
-        const s = size * (0.55 + rnd() * 0.6);
-        puffs.push({
-          cloud: c,
-          off: new THREE.Vector3((rnd() - 0.5) * size * 2.6, (rnd() - 0.3) * size * 0.35, (rnd() - 0.5) * size * 1.2),
-          scale: new THREE.Vector3(s, s * 0.55, s * 0.8),
-        });
-      }
     }
-    const color = theme.night ? 0x33465c : new THREE.Color(0xffffff).lerp(new THREE.Color(theme.skyHorizon), 0.25).getHex();
-    const mesh = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 2),
-      // A little self-light keeps the undersides from picking up the colour of the ground.
-      new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: theme.night ? 0.1 : 0.35, fog: false, transparent: true, opacity: theme.night ? 0.75 : 0.94 }),
-      puffs.length,
-    );
-    mesh.frustumCulled = false;
-    this.world.scene.add(mesh);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const p = new THREE.Vector3();
-    this.updaters.push((dt) => {
-      for (const c of clouds) {
-        c.x += c.speed * dt;
-        if (c.x > this.cx + spanX) c.x -= spanX * 2;
-      }
-      puffs.forEach((puff, i) => {
-        const c = clouds[puff.cloud];
-        p.set(c.x + puff.off.x, c.y + puff.off.y, c.z + puff.off.z);
-        mesh.setMatrixAt(i, m.compose(p, q, puff.scale));
-      });
-      mesh.instanceMatrix.needsUpdate = true;
-    });
   }
 
   // ---------- Birds ----------
@@ -790,8 +712,8 @@ export class Ambient {
     // A tunnel mouth at each end for the train to come out of and vanish into.
     const p = new THREE.Vector3();
     const p2 = new THREE.Vector3();
-    const rockGeo = new THREE.IcosahedronGeometry(1, 1);
-    const rockMat = new THREE.MeshStandardMaterial({ color: theme.meadow ? 0x8a8273 : 0x5d646d, roughness: 0.95, flatShading: true });
+    const rockGeo = makeRockGeometry(77, 5);
+    const rockMat = this.world.rockMat;
     const hole = new THREE.MeshBasicMaterial({ color: 0x05070a });
     for (const d of [0, length]) {
       // A rock outcrop the line runs into, with a black portal in its face.

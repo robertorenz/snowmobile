@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import type { World } from './world';
 import type { Crossing } from './track';
 import { mulberry32 } from './util';
+import { kitMaterial } from './kit';
+import { groomerGeometry, logGeometry } from './props';
+import { makeRockGeometry, rockMaterial } from './rocks';
 
 /** Something moving on the course that a sled can run into. */
 export interface Mover {
@@ -98,27 +101,10 @@ export class Hazards {
   private addPlough(lane: number, speed: number, start: number) {
     const { track, scene } = this.world;
     const g = new THREE.Group();
-    const orange = new THREE.MeshStandardMaterial({ color: 0xe8862a, roughness: 0.55 });
-    const dark = new THREE.MeshStandardMaterial({ color: 0x20272e, roughness: 0.8 });
-    const steel = new THREE.MeshStandardMaterial({ color: 0xb8c2cb, roughness: 0.4, metalness: 0.6 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.2, 4.2), orange);
-    body.position.y = 1.2;
-    const cab = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.1, 1.7), orange);
-    cab.position.set(0, 2.3, 0.6);
-    const glass = new THREE.Mesh(new THREE.BoxGeometry(2.14, 0.6, 1.3), new THREE.MeshStandardMaterial({ color: 0x1b2a38, roughness: 0.2, metalness: 0.4 }));
-    glass.position.set(0, 2.42, 0.7);
-    // The blade is angled, to throw the snow to one side.
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(3.6, 1.1, 0.25), steel);
-    blade.position.set(0, 0.6, 2.5);
-    blade.rotation.y = 0.3;
+    g.add(new THREE.Mesh(groomerGeometry(), this.world.reflective(kitMaterial(), 0.6)));
     const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.24, 10), new THREE.MeshStandardMaterial({ color: 0xffb020, emissive: 0xffa000, emissiveIntensity: 3 }));
-    beacon.position.set(0, 2.98, 0.6);
-    g.add(body, cab, glass, blade, beacon);
-    for (const x of [-1.05, 1.05]) {
-      const tread = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.75, 4.3), dark);
-      tread.position.set(x, 0.38, 0);
-      g.add(tread);
-    }
+    beacon.position.set(0, 3.1, -0.1);
+    g.add(beacon);
     g.traverse((o) => (o.castShadow = true));
     scene.add(g);
     const m: Mover = { kind: 'plough', x: 0, y: 0, z: 0, r: 2.4, idx: 0, lateral: 0, radius: 2.6, active: true, solid: true, height: 3, mesh: g };
@@ -139,11 +125,11 @@ export class Hazards {
   private addRockfall(at: number, length: number, side: 1 | -1, every: number, seed: number) {
     const { track, scene, terrain } = this.world;
     const rnd = mulberry32(seed * 131 + 7);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x6a6f76, roughness: 0.95, flatShading: true });
+    const mat = rockMaterial(0x7d848c, false, 0xffffff, this.world.quality.plainGround, 0);
     const chutes = Math.max(2, Math.round(length / 28));
     for (let k = 0; k < chutes; k++) {
       const r = 1.05 + rnd() * 0.5;
-      const mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), mat);
+      const mesh = new THREE.Mesh(makeRockGeometry(seed * 10 + k, 4).scale(r, r, r), mat);
       mesh.castShadow = true;
       scene.add(mesh);
       const m: Mover = { kind: 'rock', x: 0, y: 0, z: 0, r, idx: 0, lateral: 0, radius: r + 1, active: false, solid: false, height: r * 2, mesh };
@@ -176,13 +162,13 @@ export class Hazards {
   /** Logs rolling down a stretch of road toward the riders, each in a different lane every time. */
   private addLogs(from: number, to: number, count: number, seed: number) {
     const { track, scene } = this.world;
-    const bark = new THREE.MeshStandardMaterial({ color: 0x5a4030, roughness: 0.95 });
-    const cut = new THREE.MeshStandardMaterial({ color: 0xc9a878, roughness: 0.9 });
+    const mat = kitMaterial();
+    const geo = logGeometry(4.2, 0.55, false, false);
     const distance = to - from;
     const period = distance / LOG_SPEED;
     for (let k = 0; k < count; k++) {
       const g = new THREE.Group();
-      const log = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 4.2, 10).rotateZ(Math.PI / 2), [bark, cut, cut]);
+      const log = new THREE.Mesh(geo, mat);
       log.castShadow = true;
       g.add(log);
       scene.add(g);
